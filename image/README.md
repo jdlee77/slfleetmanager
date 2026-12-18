@@ -51,6 +51,8 @@ Take the card out and put it back in. A drive called **bootfs** appears. Open
 | `READONLY` | `yes` for a Pi left unattended at a site |
 | `LAT`, `LON` | Optional: the site's position for the map, if the dish doesn't share its own (e.g. `39.7392` and `-104.9903`) |
 | `GPS` | `yes` if a USB GPS receiver is plugged into the Pi (needs internet on first boot) |
+| `GITHUB_TOKEN` | Read-only GitHub token so the Pi can see new releases (the repository is private). Removed from the card once set up |
+| `AUTO_UPDATE` | `yes` to install new releases by itself (checked daily); otherwise install from the dashboard's Admin page |
 
 Save the file and eject the card. Passwords and keys are wiped from the card
 once the Pi has stored them.

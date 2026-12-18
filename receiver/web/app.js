@@ -826,6 +826,161 @@
     }).join("");
   }
 
+  // ------------------------------------------------------------ admin page
+  var admin = { data: null, timer: null, failing: false, tokenMsg: "" };
+  var BUSY = { checking: 1, installing: 1 };
+  function vkey(v) { return (String(v || "").match(/\d+/g) || []).map(Number); }
+  function vcmp(a, b) {
+    var x = vkey(a), y = vkey(b);
+    for (var i = 0; i < Math.max(x.length, y.length); i++) { var d = (x[i] || 0) - (y[i] || 0); if (d) return d; }
+    return 0;
+  }
+  function adminMode() { return location.hash === "#admin"; }
+  function route() {
+    var on = adminMode();
+    document.body.classList.toggle("admin-mode", on);
+    $("admin").hidden = !on;
+    $("admin-link").setAttribute("aria-current", on ? "page" : "false");
+    clearTimeout(admin.timer);
+    if (on) { loadAdmin(); window.scrollTo(0, 0); }
+    else if (state.data) { renderMap(); renderCharts(); renderHeatmap(); }
+  }
+  function adminBusy() {
+    var u = admin.data && admin.data.update;
+    return !!(u && (BUSY[u.state] || u.request_pending));
+  }
+  function loadAdmin() {
+    clearTimeout(admin.timer);
+    return fetch("ui/admin.json", { cache: "no-store", credentials: "same-origin" })
+      .then(function (r) { if (!r.ok) throw new Error("The receiver answered " + r.status + "."); return r.json(); })
+      .then(function (d) { admin.data = d; admin.failing = false; renderAdmin(); })
+      .catch(function (e) { admin.failing = String(e.message || e); renderAdmin(); })
+      .then(function () {
+        if (!adminMode()) return;
+        // poll quickly while an update runs; the dashboard itself restarts during an install
+        admin.timer = setTimeout(loadAdmin, adminBusy() || admin.failing ? 3000 : 30000);
+      });
+  }
+  function adminPost(body) {
+    return fetch("ui/admin", {
+      method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+    }).then(function (r) {
+      if (!r.ok) return r.text().then(function (t) { throw new Error(t.trim() || "The receiver answered " + r.status); });
+      if (admin.data) admin.data.update.request_pending = true;
+      renderAdmin();
+      setTimeout(loadAdmin, 1000);
+    });
+  }
+  function kv(rows) {
+    return '<dl class="kv">' + rows.filter(function (r) { return r && r[1] != null && r[1] !== ""; }).map(function (r) {
+      return "<dt>" + r[0] + "</dt><dd>" + r[1] + "</dd>";
+    }).join("") + "</dl>";
+  }
+  function relDate(s) { return s ? esc(dateTime(t(s))) + ' <span class="muted">(' + esc(ago(s)) + ")</span>" : ""; }
+  function updatePill(u) {
+    if (u.request_pending && !BUSY[u.state]) return '<span class="pill">' + glyph("New") + "Starting…</span>";
+    if (u.state === "installing") return '<span class="pill">' + glyph("Degraded") + "Installing</span>";
+    if (u.state === "checking") return '<span class="pill">' + glyph("New") + "Checking</span>";
+    if (u.state === "error" || u.state === "missing") return '<span class="pill">' + glyph("Offline") + (u.state === "missing" ? "Not set up" : "Problem") + "</span>";
+    if (u.update_available) return '<span class="pill">' + glyph("Degraded") + "Update available</span>";
+    return '<span class="pill">' + glyph("Online") + "Up to date</span>";
+  }
+  function renderAdmin() {
+    if (!adminMode()) return;
+    var d = admin.data;
+    if (!d) {
+      $("adm-software").innerHTML = '<p class="muted">' + (admin.failing ? esc(admin.failing) : "Loading…") + "</p>";
+      return;
+    }
+    var u = d.update || {}, rel = u.latest || null, busy = adminBusy();
+    var focused = document.activeElement && document.activeElement.id === "gh-token";
+    var banner = admin.failing
+      ? '<div class="cause">' + (u.state === "installing" ? "The dashboard is restarting as part of the update. This page reconnects by itself." : "Can’t reach the receiver: " + esc(admin.failing)) + "</div>" : "";
+    var buttons = '<div class="adm-actions"><button type="button" class="btn" data-adm="check"' + (busy || u.state === "missing" ? " disabled" : "") + ">Check for updates</button>" +
+      (u.update_available && rel ? '<button type="button" class="btn primary" data-adm="install"' + (busy ? " disabled" : "") + ">Install " + esc(rel.tag) + "</button>" : "") + "</div>";
+    var log = (u.log || []).slice(-20);
+    var showLog = log.length && (u.state === "installing" || u.state === "error" || u.last_result);
+    $("adm-software").innerHTML =
+      '<div class="card-head"><h2>Software updates</h2>' + updatePill(u) + "</div>" + banner +
+      '<p class="adm-msg">' + esc(u.message || "") + "</p>" +
+      kv([
+        ["Installed", esc(u.installed || (d.system && d.system.receiver_version ? "v" + d.system.receiver_version : "unknown"))],
+        ["Latest release", rel ? esc(rel.tag) + (rel.published ? ' <span class="muted">· ' + esc(dateTime(t(rel.published))) + "</span>" : "") : ""],
+        ["Last checked", relDate(u.checked_at)],
+        ["Source", u.repo ? '<span class="num">github.com/' + esc(u.repo) + "</span>" + (rel && rel.url ? ' · <a href="' + esc(rel.url) + '" target="_blank" rel="noopener">release page</a>' : "") : ""],
+        ["Last update", u.last_result ? esc(u.last_result.tag) + " " + (u.last_result.ok ? "installed" : "failed, rolled back") + ", " + esc(ago(u.last_result.at)) : ""]
+      ]) + buttons +
+      (rel && rel.notes && u.update_available ? '<details class="notes" open><summary>What’s new in ' + esc(rel.tag) + '</summary><pre>' + esc(rel.notes) + "</pre></details>" : "") +
+      (showLog ? '<details class="notes"' + (u.state === "installing" || u.state === "error" ? " open" : "") + '><summary>Update log</summary><pre class="log">' + esc(log.join("\n")) + "</pre></details>" : "") +
+      (u.state === "missing" ? "" :
+      '<h3 class="adm-h">Settings</h3>' +
+      '<label class="check"><input type="checkbox" id="auto-install"' + (u.auto_install ? " checked" : "") + (busy ? " disabled" : "") +
+        "> Install new releases automatically</label>" +
+      '<p class="small muted">This Pi checks GitHub once a day. Automatic updates install a new release by themselves and roll back if the services don’t come back.</p>' +
+      '<h3 class="adm-h">GitHub access</h3>' +
+      '<p class="small">' + (u.token_set ? glyph("Online") + " A token is saved on this Pi." : glyph("Degraded") + " No token saved. The repository is private, so this Pi needs one to see releases.") + "</p>" +
+      '<div class="loc-row"><input id="gh-token" class="search" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…" aria-label="GitHub access token">' +
+      '<button type="button" class="btn" data-adm="token"' + (busy ? " disabled" : "") + ">Save token</button>" +
+      (u.token_set ? '<button type="button" class="btn" data-adm="token-clear"' + (busy ? " disabled" : "") + ">Remove</button>" : "") + "</div>" +
+      (admin.tokenMsg ? '<p class="small loc-msg" role="alert">' + esc(admin.tokenMsg) + "</p>" : "") +
+      '<p class="small muted">On github.com: Settings → Developer settings → Fine-grained tokens → Generate new token. Choose only this repository and set Repository permissions → Contents to Read-only. The token is kept on this Pi, readable only by root, and never shown again.</p>');
+    if (focused && $("gh-token")) $("gh-token").focus();
+
+    var s = d.system || {}, svc = s.services || {};
+    var memUsed = s.mem_total_mb ? Math.round(100 * (1 - s.mem_available_mb / s.mem_total_mb)) : null;
+    $("adm-system").innerHTML = '<div class="card-head"><h2>This Pi</h2><span class="muted small num">' + esc(s.hostname || "") + "</span></div>" +
+      kv([
+        ["Model", esc(s.model || "")], ["System", esc(s.os || "")],
+        ["Up for", isNum(s.uptime_s) ? (s.uptime_s >= 172800 ? fmt(s.uptime_s / 86400, 1, "days") : esc(dur(s.uptime_s / 60))) : ""],
+        ["CPU temperature", isNum(s.cpu_temp_c) ? (s.cpu_temp_c >= 80 ? glyph("Offline") : s.cpu_temp_c >= 70 ? glyph("Degraded") : "") + fmt(s.cpu_temp_c, 1, "°C") : ""],
+        ["Load", s.load ? esc(s.load.join(" · ")) + ' <span class="muted">(' + esc(s.cpus) + " cores)</span>" : ""],
+        ["Memory", memUsed != null ? memUsed + "% used of " + fmt(s.mem_total_mb / 1024, 1, "GB") : ""],
+        ["SD card", isNum(s.disk_free_gb) ? (s.disk_free_gb < 1 ? glyph("Offline") : "") + fmt(s.disk_free_gb, 1, "GB") + " free of " + fmt(s.disk_total_gb, 0, "GB") + (s.read_only ? " · read-only" : "") : ""]
+      ]) +
+      '<h3 class="adm-h">Services</h3><ul class="svc">' + Object.keys(svc).map(function (k) {
+        var st = svc[k], g = st === "active" ? "Online" : st === "activating" || st === "reloading" ? "Degraded" : "Offline";
+        return "<li>" + glyph(g) + '<span class="num">' + esc(k.replace(/\.(service|path|timer)$/, "")) + '</span><span class="muted small">' + esc(st) + "</span></li>";
+      }).join("") + "</ul>";
+
+    var latest = rel ? rel.tag : u.installed;
+    var agents = d.agents || [];
+    $("adm-agents").innerHTML = '<div class="card-head"><h2>Field Pis and connectors</h2><span class="muted small">' + agents.length + "</span></div>" +
+      (agents.length ? '<table class="tbl"><thead><tr><th>Agent</th><th>Version</th><th>Last reading</th></tr></thead><tbody>' + agents.map(function (a) {
+        var behind = a.version && latest && vcmp(a.version, latest) < 0;
+        return "<tr><td>" + esc(a.agent_id) + '<div class="muted small">' + esc(a.site || "") + " · " + a.terminals + (a.terminals === 1 ? " dish" : " dishes") + "</div></td>" +
+          '<td class="ver">' + (a.version ? (behind ? glyph("Degraded") : "") + esc(a.version) : '<span class="muted">unknown</span>') + "</td>" +
+          "<td>" + esc(a.last_reading ? ago(a.last_reading) : "–") + "</td></tr>";
+      }).join("") + "</tbody></table>" +
+      '<p class="small muted">Field Pis update themselves when automatic updates are on there, or with <code>sudo starlink-update install</code> over SSH.</p>'
+        : '<p class="muted">No agents have reported yet.</p>');
+  }
+  document.addEventListener("click", function (ev) {
+    var b = ev.target.closest("button[data-adm]");
+    if (!b) return;
+    var u = (admin.data && admin.data.update) || {};
+    var fail = function (e) { window.alert("Not sent: " + (e.message || e)); loadAdmin(); };
+    if (b.dataset.adm === "check") adminPost({ action: "check" }).catch(fail);
+    else if (b.dataset.adm === "install") {
+      var tag = u.latest && u.latest.tag;
+      if (tag && window.confirm("Install " + tag + " on this Pi?\n\nThe dashboard and agent restart during the update, usually for under a minute. If they don’t come back healthy, the previous version is restored.")) {
+        adminPost({ action: "install", tag: tag }).catch(fail);
+      }
+    } else if (b.dataset.adm === "token") {
+      var v = $("gh-token").value.trim();
+      if (!/^[A-Za-z0-9_\-]{20,255}$/.test(v)) { admin.tokenMsg = "Paste the whole token. It starts with github_pat_ or ghp_."; renderAdmin(); return; }
+      admin.tokenMsg = "";
+      adminPost({ action: "token", token: v }).catch(fail);
+    } else if (b.dataset.adm === "token-clear") {
+      if (window.confirm("Remove the GitHub token from this Pi? It won’t see new releases until you add one again.")) adminPost({ action: "token", token: "" }).catch(fail);
+    }
+  });
+  document.addEventListener("change", function (ev) {
+    if (ev.target.id === "auto-install") {
+      adminPost({ action: "settings", auto_install: ev.target.checked }).catch(function (e) { window.alert("Not saved: " + (e.message || e)); loadAdmin(); });
+    }
+  });
+  window.addEventListener("hashchange", route);
+
   // ------------------------------------------------------------ interaction
   function select(id) {
     if (id === state.selected) return;
@@ -886,6 +1041,7 @@
   });
   setInterval(function () { if (!document.hidden) load(); }, REFRESH_MS);
   setInterval(freshness, 10000);
-  document.addEventListener("visibilitychange", function () { if (!document.hidden) load(); });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) { load(); if (adminMode()) loadAdmin(); } });
   load();
+  route();
 })();

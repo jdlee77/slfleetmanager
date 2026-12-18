@@ -17,6 +17,8 @@ on:
       - "agent/**"
       - "receiver/**"
       - "incontrol/**"
+      - "updater/**"
+      - "VERSION"
       - "wizard.sh"
       - ".github/workflows/build-image.yml"
 
@@ -42,6 +44,15 @@ jobs:
       - name: Run tests
         run: python3 -m unittest discover -s tests -v
 
+      - name: Check the tag matches VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          want="v$(tr -d ' \n' < VERSION)"
+          [ "$GITHUB_REF_NAME" = "$want" ] || { echo "Tag $GITHUB_REF_NAME doesn't match VERSION ($want)"; exit 1; }
+
+      - name: Build the update bundle
+        run: ./build-bundle.sh
+
       - name: Build image
         env:
           RELEASE_URL: ${{ startsWith(github.ref, 'refs/tags/') && format('https://github.com/{0}/releases/download/{1}', github.repository, github.ref_name) || '' }}
@@ -55,12 +66,19 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+      - name: Keep the update bundle as a download
+        uses: actions/upload-artifact@v4
+        with:
+          name: starlink-fleet-update
+          path: dist/starlink-fleet-*
+          retention-days: 14
+
       - name: Attach to a release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
-            gh release create "$GITHUB_REF_NAME" --title "Starlink fleet $GITHUB_REF_NAME" \
-              --notes "SD card image for Raspberry Pi 5 and 4. Write it with Raspberry Pi Imager, edit starlink.txt on the card, then boot. See image/README.md."
-          gh release upload "$GITHUB_REF_NAME" image/out/* --clobber
+            gh release create "$GITHUB_REF_NAME" --title "Starlink fleet $GITHUB_REF_NAME" --generate-notes \
+              --notes "Pis with the updater show this release on the dashboard's Admin page (or install it by themselves with automatic updates on). For a new Pi, write the SD card image with Raspberry Pi Imager, edit starlink.txt on the card, then boot. See image/README.md."
+          gh release upload "$GITHUB_REF_NAME" image/out/* dist/starlink-fleet-* --clobber

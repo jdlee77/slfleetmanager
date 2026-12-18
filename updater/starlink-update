@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Software updates for a Starlink fleet Pi, from the project's GitHub releases.
+
+    starlink-update check            look for a newer release
+    starlink-update install [TAG]    install the latest release (TAG must be it)
+    starlink-update auto             daily timer: check, and install if auto_install is on
+    starlink-update request          handle a request the web dashboard left (path unit)
+    starlink-update set-token        read a GitHub token from stdin and keep it (root only)
+    starlink-update status           print the current state
+
+A release must carry starlink-fleet-<tag>.tar.gz and its .sha256 (the release
+workflow attaches both). Installing:
+  1. downloads both and checks the SHA-256,
+  2. unpacks into a work folder and checks the Python files compile,
+  3. backs up the installed programs and service files,
+  4. runs the installers for the parts this Pi has (receiver, agent, InControl),
+  5. checks the services come back healthy, and restores the backup if not.
+Settings and data (/etc/starlink-*, /var/lib/starlink-*) are never touched.
+
+Runs as root, from starlink-update.service. Standard library only.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import tomllib
+import urllib.error
+import urllib.request
+
+CONF_DIR = os.environ.get("STARLINK_UPDATE_CONF", "/etc/starlink-update")
+STATE_DIR = os.environ.get("STARLINK_UPDATE_STATE", "/var/lib/starlink-update")
+REQUEST = os.environ.get("STARLINK_UPDATE_REQUEST", "/var/lib/starlink-receiver/update-request.json")
+SETUP_DIR = os.environ.get("STARLINK_SETUP_DIR", "/opt/starlink-setup")
+API = os.environ.get("STARLINK_UPDATE_API", "https://api.github.com")
+DRY = os.environ.get("STARLINK_UPDATE_DRY") == "1"   # tests: don't run installers or systemctl
+CONFIG = os.path.join(CONF_DIR, "config.toml")
+TOKEN = os.path.join(CONF_DIR, "token")
+STATUS = os.path.join(STATE_DIR, "status.json")
+UA = "starlink-fleet-updater"
+SERVICES = ["starlink-receiver", "starlink-agent", "starlink-incontrol"]
+BACKUP_PATHS = ["/opt/starlink-agent", "/opt/starlink-receiver", "/opt/starlink-incontrol", SETUP_DIR,
+                "/usr/local/sbin/starlink-update", "/usr/local/bin/starlink-export"]
+
+
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def vkey(v: str):
+    """'v0.10.2' sorts after 'v0.9.9'. Unknown versions sort first."""
+    nums = re.findall(r"\d+", v or "")
+    return tuple(int(n) for n in nums) if nums else (-1,)
+
+
+# ---------------------------------------------------------------- state
+
+def load_config() -> dict:
+    cfg = {"repo": "", "auto_install": False}
+    try:
+        with open(CONFIG, "rb") as f:
+            cfg.update(tomllib.load(f))
+    except FileNotFoundError:
+        pass
+    return cfg
+
+
+def save_config(cfg: dict) -> None:
+    os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
+    text = ("# Software updates for this Pi. Change with the dashboard's Admin page or by hand.\n"
+            f"repo = {json.dumps(cfg['repo'])}\n"
+            f"auto_install = {'true' if cfg.get('auto_install') else 'false'}\n")
+    _write(CONFIG, text, 0o600)
+
+
+def token() -> str:
+    try:
+        with open(TOKEN) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
+
+
+def installed_version() -> str:
+    try:
+        with open(os.path.join(SETUP_DIR, "VERSION")) as f:
+            v = f.read().strip()
+            return v if v.startswith("v") else "v" + v
+    except FileNotFoundError:
+        return ""
+
+
+def _write(path: str, text: str, mode: int) -> None:
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+class Status:
+    """status.json: what the dashboard shows. World-readable, holds no secrets."""
+
+    def __init__(self):
+        os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+        try:
+            with open(STATUS) as f:
+                self.d = json.load(f)
+        except (OSError, ValueError):
+            self.d = {}
+        self.d.setdefault("log", [])
+
+    def save(self, **kw):
+        cfg = load_config()
+        self.d.update(kw, installed=installed_version(), repo=cfg["repo"], auto_install=bool(cfg["auto_install"]),
+                      token_set=bool(token()), updated_at=now())
+        _write(STATUS, json.dumps(self.d, indent=1), 0o644)
+
+    def log(self, msg: str, fresh: bool = False):
+        print(msg, flush=True)
+        if fresh:
+            self.d["log"] = []
+        self.d["log"] = (self.d["log"] + [f"{now()[11:19]} {msg}"])[-60:]
+        self.save()
+
+
+# ---------------------------------------------------------------- GitHub
+
+class UpdateError(Exception):
+    pass
+
+
+def _request(url: str, accept: str = "application/vnd.github+json", timeout: float = 30):
+    req = urllib.request.Request(url, headers={"Accept": accept, "User-Agent": UA,
+                                               "X-GitHub-Api-Version": "2022-11-28"})
+    if token():
+        # not sent on to the download host GitHub redirects to
+        req.add_unredirected_header("Authorization", f"Bearer {token()}")
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def github(path: str):
+    try:
+        with _request(API + path) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise UpdateError("GitHub refused the access token. Create a new one and save it on the Admin page.") from None
+        if e.code == 403:
+            raise UpdateError("GitHub refused the request (rate limit or token permissions). Try again later.") from None
+        if e.code == 404:
+            raise LookupError(path) from None
+        raise UpdateError(f"GitHub answered {e.code}.") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise UpdateError(f"Can't reach GitHub ({getattr(e, 'reason', e)}). Check this Pi's internet connection.") from None
+
+
+def latest_release(repo: str) -> dict:
+    if not repo:
+        raise UpdateError("No GitHub repository set. Add repo = \"owner/name\" to " + CONFIG)
+    try:
+        rel = github(f"/repos/{repo}/releases/latest")
+    except LookupError:
+        try:
+            github(f"/repos/{repo}")
+        except LookupError:
+            raise UpdateError(f"Can't see {repo} on GitHub. A private repository needs an access token "
+                              "(Admin page, GitHub access).") from None
+        raise UpdateError(f"{repo} has no releases yet.") from None
+    tag = rel.get("tag_name", "")
+    assets = {a["name"]: a for a in rel.get("assets", [])}
+    bundle = f"starlink-fleet-{tag}.tar.gz"
+    return {"tag": tag, "name": rel.get("name") or tag, "published": rel.get("published_at"),
+            "notes": (rel.get("body") or "")[:8000], "url": rel.get("html_url"),
+            "bundle": assets.get(bundle, {}).get("url"), "bundle_name": bundle,
+            "bundle_size": assets.get(bundle, {}).get("size"),
+            "sha256": assets.get(bundle + ".sha256", {}).get("url")}
+
+
+def download(url: str, dest: str, limit: int = 200 * 1024 * 1024) -> None:
+    try:
+        with _request(url, accept="application/octet-stream", timeout=120) as r, open(dest, "wb") as f:
+            n = 0
+            while chunk := r.read(1 << 16):
+                n += len(chunk)
+                if n > limit:
+                    raise UpdateError("Download is larger than expected; stopped.")
+                f.write(chunk)
+    except urllib.error.HTTPError as e:
+        raise UpdateError(f"Download failed ({e.code}).") from None
+    except (urllib.error.URLError, OSError) as e:
+        raise UpdateError(f"Download failed ({getattr(e, 'reason', e)}).") from None
+
+
+# ---------------------------------------------------------------- commands
+
+def check(st: Status, quiet: bool = False) -> dict:
+    st.save(state="checking", message="Checking GitHub for updates…")
+    try:
+        rel = latest_release(load_config()["repo"])
+    except UpdateError as e:
+        st.save(state="error", message=str(e), checked_at=now())
+        raise
+    newer = vkey(rel["tag"]) > vkey(installed_version())
+    msg = (f"{rel['tag']} is available." if newer else "This Pi is up to date.")
+    if newer and not rel["bundle"]:
+        msg = f"{rel['tag']} is out, but its release has no {rel['bundle_name']} to install."
+    st.save(state="idle", message=msg, checked_at=now(), latest=rel, update_available=newer and bool(rel["bundle"]))
+    if not quiet:
+        print(msg)
+    return rel
+
+
+def systemctl(*args) -> subprocess.CompletedProcess:
+    if DRY:
+        return subprocess.CompletedProcess(args, 0, "active\n", "")
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True)
+
+
+def active(svc: str) -> bool:
+    return systemctl("is-active", svc).stdout.strip() == "active"
+
+
+def run(cmd: list[str], st: Status) -> None:
+    if DRY:
+        st.log("would run: " + " ".join(cmd))
+        return
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    for line in (p.stdout + p.stderr).splitlines()[-8:]:
+        print("    " + line)
+    if p.returncode:
+        last = ((p.stderr or p.stdout).strip().splitlines() or [""])[-1]
+        raise UpdateError(f"{os.path.relpath(cmd[-1], os.path.dirname(os.path.dirname(cmd[-1])))} failed "
+                          f"(exit {p.returncode}). {last}")
+
+
+def receiver_port() -> int:
+    try:
+        with open("/etc/systemd/system/starlink-receiver.service") as f:
+            m = re.search(r"--port (\d+)", f.read())
+            return int(m.group(1)) if m else 8080
+    except OSError:
+        return 8080
+
+
+def healthy(services: list[str], st: Status) -> bool:
+    if DRY:
+        return os.environ.get("STARLINK_UPDATE_FAIL_HEALTH") != "1"
+    time.sleep(15)
+    for svc in services:
+        for _ in range(12):  # up to a minute each
+            if active(svc):
+                break
+            time.sleep(5)
+        else:
+            st.log(f"{svc} didn't start")
+            return False
+    if "starlink-receiver" in services:
+        for _ in range(12):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{receiver_port()}/healthz", timeout=5) as r:
+                    if r.status == 200:
+                        break
+            except OSError:
+                pass
+            time.sleep(5)
+        else:
+            st.log("the receiver doesn't answer")
+            return False
+    time.sleep(10)  # still up a little later, not crash-looping
+    return all(active(s) for s in services)
+
+
+def safe_extract(tar_path: str, dest: str) -> str:
+    with tarfile.open(tar_path) as t:
+        for m in t.getmembers():
+            if m.name.startswith("/") or ".." in m.name.split("/") or not (m.isfile() or m.isdir()):
+                raise UpdateError(f"Unexpected file in the bundle: {m.name}")
+        t.extractall(dest, filter="data")
+    root = os.path.join(dest, "starlink-fleet")
+    for need in ("VERSION", "wizard.sh", "agent/install.sh", "receiver/install.sh", "receiver/starlink_receiver.py",
+                 "agent/starlink_agent.py", "updater/starlink-update"):
+        if not os.path.exists(os.path.join(root, need)):
+            raise UpdateError(f"The bundle is missing {need}.")
+    for dirpath, _, files in os.walk(root):
+        for fn in files:
+            if fn.endswith(".py") or fn == "starlink-update":
+                try:
+                    with open(os.path.join(dirpath, fn), "rb") as f:
+                        compile(f.read(), fn, "exec")
+                except (SyntaxError, ValueError) as e:
+                    raise UpdateError(f"{fn} in the bundle doesn't compile: {e}") from None
+    return root
+
+
+def backup(path: str) -> None:
+    with tarfile.open(path, "w:gz") as t:
+        for p in BACKUP_PATHS + sorted(f"/etc/systemd/system/{f}" for f in _units()):
+            if os.path.lexists(p):
+                t.add(p, filter=lambda m: None if "/venv/" in f"/{m.name}/" or m.name.endswith("/venv") else m)
+
+
+def _units():
+    try:
+        return [f for f in os.listdir("/etc/systemd/system") if f.startswith("starlink-")
+                and f.endswith((".service", ".path", ".timer"))]
+    except OSError:
+        return []
+
+
+def restore(path: str, st: Status) -> None:
+    st.log("restoring the previous version")
+    if DRY:
+        return
+    for p in ("/opt/starlink-receiver/web",):  # files the new version added would otherwise stay
+        shutil.rmtree(p, ignore_errors=True)
+    with tarfile.open(path) as t:
+        t.extractall("/", filter="tar")
+    systemctl("daemon-reload")
+
+
+def install(st: Status, want: str | None = None) -> None:
+    st.log("Starting the update", fresh=True)
+    rel = check(st, quiet=True)
+    if want and want != rel["tag"]:
+        raise UpdateError(f"{want} isn't the latest release ({rel['tag']}). Check again.")
+    if not rel["bundle"] or not rel["sha256"]:
+        raise UpdateError(f"The {rel['tag']} release has no {rel['bundle_name']} and .sha256 to install.")
+    if vkey(rel["tag"]) <= vkey(installed_version()) and not want:
+        st.save(state="idle", message="This Pi is up to date.")
+        return
+    if not DRY and subprocess.run(["findmnt", "-n", "-o", "FSTYPE", "/"], capture_output=True, text=True).stdout.strip() == "overlay":
+        raise UpdateError("The SD card is read-only (overlay mode), so an update wouldn't survive a reboot. "
+                          "Turn read-only mode off (sudo raspi-config nonint do_overlayfs 1, reboot), update, then turn it back on.")
+    if shutil.disk_usage(STATE_DIR).free < 300 * 1024 * 1024:
+        raise UpdateError("Less than 300 MB free on the SD card.")
+
+    work = os.path.join(STATE_DIR, "work")
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work, mode=0o700)
+    tgz = os.path.join(work, rel["bundle_name"])
+    st.save(state="installing", message=f"Downloading {rel['tag']}…", target=rel["tag"])
+    st.log(f"Downloading {rel['bundle_name']}")
+    download(rel["bundle"], tgz)
+    download(rel["sha256"], tgz + ".sha256", limit=4096)
+    with open(tgz + ".sha256") as f:
+        want_sum = f.read().split()[0].lower()
+    h = hashlib.sha256()
+    with open(tgz, "rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    if h.hexdigest() != want_sum:
+        raise UpdateError("The download's SHA-256 doesn't match the release. Nothing was changed.")
+    st.log("Checksum matches")
+    root = safe_extract(tgz, os.path.join(work, "new"))
+    st.log("Unpacked and checked")
+
+    services = [s for s in SERVICES if active(s)]
+    parts = [p for p, d in (("receiver", "/opt/starlink-receiver"), ("agent", "/opt/starlink-agent"),
+                            ("incontrol", "/opt/starlink-incontrol")) if os.path.isdir(d)]
+    os.makedirs(os.path.join(STATE_DIR, "backup"), mode=0o700, exist_ok=True)
+    bak = os.path.join(STATE_DIR, "backup", f"before-{rel['tag']}.tar.gz")
+    st.log(f"Backing up {installed_version() or 'the current version'}")
+    backup(bak)
+    old = sorted(os.listdir(os.path.dirname(bak)), key=lambda f: os.path.getmtime(os.path.join(os.path.dirname(bak), f)))
+    for f in old[:-2]:  # keep the last two backups
+        os.remove(os.path.join(os.path.dirname(bak), f))
+
+    st.save(message=f"Installing {rel['tag']}…")
+    try:
+        for part in parts:
+            st.log(f"Installing the {part}")
+            run(["bash", os.path.join(root, part, "install.sh")], st)
+        st.log("Updating the setup files")
+        if not DRY:
+            wheels = os.path.join(SETUP_DIR, "wheels")
+            keep = os.path.join(work, "wheels")
+            if os.path.isdir(wheels):
+                shutil.move(wheels, keep)
+            shutil.rmtree(SETUP_DIR, ignore_errors=True)
+            shutil.copytree(root, SETUP_DIR)
+            if os.path.isdir(keep):
+                shutil.move(keep, wheels)
+            shutil.copy2(os.path.join(root, "export-csv.sh"), "/usr/local/bin/starlink-export")
+        else:
+            os.makedirs(SETUP_DIR, exist_ok=True)
+            shutil.copy2(os.path.join(root, "VERSION"), os.path.join(SETUP_DIR, "VERSION"))
+        run(["bash", os.path.join(root, "updater", "install.sh"), "--upgrade"], st)
+        systemctl("daemon-reload")
+        for svc in services:
+            st.log(f"Restarting {svc}")
+            systemctl("restart", svc)
+        st.log("Checking the services")
+        if not healthy(services, st):
+            raise UpdateError("The services didn't come back healthy after the update.")
+    except (UpdateError, OSError, subprocess.SubprocessError) as e:
+        st.log(f"Failed: {e}")
+        restore(bak, st)
+        for svc in services:
+            systemctl("restart", svc)
+        st.save(state="error", message=f"Update to {rel['tag']} failed and the previous version was restored. {e}",
+                update_available=True, last_result={"tag": rel["tag"], "ok": False, "at": now()})
+        raise UpdateError(str(e)) from None
+    shutil.rmtree(work, ignore_errors=True)
+    st.log(f"Updated to {rel['tag']}")
+    st.save(state="idle", message=f"Updated to {rel['tag']}.", update_available=False,
+            last_result={"tag": rel["tag"], "ok": True, "at": now()})
+
+
+def handle_request(st: Status) -> None:
+    """The dashboard writes update-request.json; this runs it once and removes it."""
+    try:
+        with open(REQUEST) as f:
+            req = json.load(f)
+    except (OSError, ValueError):
+        return
+    finally:
+        try:
+            os.remove(REQUEST)
+        except OSError:
+            pass
+    action = req.get("action")
+    if action == "check":
+        check(st)
+    elif action == "install":
+        install(st, req.get("tag"))
+    elif action == "settings":
+        cfg = load_config()
+        cfg["auto_install"] = bool(req.get("auto_install"))
+        save_config(cfg)
+        st.save(message="Automatic updates " + ("on." if cfg["auto_install"] else "off."))
+    elif action == "token":
+        t = str(req.get("token") or "").strip()
+        if t and not re.fullmatch(r"[A-Za-z0-9_\-]{20,255}", t):
+            st.save(state="error", message="That doesn't look like a GitHub token. Nothing was saved.")
+            return
+        os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
+        if t:
+            _write(TOKEN, t + "\n", 0o600)
+        elif os.path.exists(TOKEN):
+            os.remove(TOKEN)
+        st.save(message="GitHub token saved." if t else "GitHub token removed.")
+        if t:
+            check(st)
+
+
+def main() -> None:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "status":
+        try:
+            with open(STATUS) as f:
+                print(f.read())
+        except OSError:
+            print("No status yet. Run: sudo starlink-update check")
+        return
+    if os.geteuid() != 0 and not DRY:
+        sys.exit("Run with sudo.")
+    if cmd == "set-token":
+        t = sys.stdin.readline().strip()
+        os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
+        _write(TOKEN, t + "\n", 0o600)
+        print("Saved.")
+        return
+    os.makedirs(STATE_DIR, mode=0o755, exist_ok=True)
+    with open(os.path.join(STATE_DIR, ".lock"), "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            sys.exit("Another update is already running.")
+        st = Status()
+        try:
+            if cmd == "check":
+                check(st)
+            elif cmd == "install":
+                install(st, sys.argv[2] if len(sys.argv) > 2 else None)
+            elif cmd == "auto":
+                rel = check(st, quiet=True)
+                if load_config()["auto_install"] and vkey(rel["tag"]) > vkey(installed_version()) and rel["bundle"]:
+                    install(st)
+            elif cmd == "request":
+                handle_request(st)
+            else:
+                sys.exit(__doc__)
+        except UpdateError as e:
+            if st.d.get("state") not in ("error",):
+                st.save(state="error", message=str(e))
+            print(e, file=sys.stderr)
+            sys.exit(1)
+        except Exception as e:  # never leave the dashboard showing "installing" forever
+            st.save(state="error", message=f"The updater stopped unexpectedly: {e}")
+            raise
+
+
+if __name__ == "__main__":
+    main()

@@ -51,5 +51,11 @@ WIFI_COUNTRY=US
 # Optional Tailscale auth key (tskey-...) for remote access. Needs internet.
 TAILSCALE_AUTHKEY=
 
+# Software updates from GitHub, shown on the dashboard's Admin page.
+# A private repository needs a read-only access token (github_pat_...).
+# AUTO_UPDATE=yes installs new releases by itself (checked daily).
+GITHUB_TOKEN=
+AUTO_UPDATE=no
+
 # yes = make the SD card read-only once set up (for a Pi left at a site)
 READONLY=no

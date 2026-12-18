@@ -16,6 +16,7 @@ CSV files the fleet dashboard prototype uses.
 | `receiver/web/` | The web dashboard the receiver serves (no outside libraries or downloads) |
 | `incontrol/` | Peplink InControl 2 connector: reads Starlink status from your Peplink routers, no Pi needed at those sites (see `incontrol/README.md`) |
 | `image/` | Builds a ready-made SD card image for Raspberry Pi Imager (see `image/README.md`) |
+| `updater/` | Software updates from GitHub releases: the root updater, its systemd units and installer |
 | `tests/` | End-to-end tests with a fake dish: `python3 -m unittest discover -s tests -v` |
 
 ## What the agent collects
@@ -107,6 +108,45 @@ The map places each dish from the first of these that has a position:
 The detail panel says which one is in use. The Streets button shows an
 OpenStreetMap street map under the pins, which needs internet in the browser
 and loads map pictures from openstreetmap.org. Turn it off for the plain outline.
+
+## Software updates
+
+Each Pi has an updater that checks this repository's GitHub releases once a day.
+On the dashboard, **Admin** shows the installed and latest versions, the release
+notes, an **Install** button, this Pi's health (temperature, memory, SD card,
+services) and the version every field Pi reports.
+
+Installing a release:
+
+1. downloads `starlink-fleet-<tag>.tar.gz` and checks it against the release's `.sha256`,
+2. backs up the installed programs, then runs the installers for the parts this Pi has,
+3. restarts the services and checks they come back (the dashboard is away for under a
+   minute), and restores the backup if they don't.
+
+Settings and data (`/etc/starlink-*`, `/var/lib/starlink-*`) are never touched. The
+dashboard itself never runs as root: it leaves a request file that
+`starlink-update.path` hands to the updater.
+
+The repository is private, so each Pi needs a read-only token: on github.com,
+Settings → Developer settings → Fine-grained tokens, choose only this repository and
+set **Contents** to **Read-only**. Paste it on the Admin page, in the wizard, as
+`GITHUB_TOKEN` in `starlink.txt`, or with `sudo starlink-update set-token`.
+
+Field Pis have no dashboard: turn on automatic updates there (wizard, or
+`AUTO_UPDATE=yes` in `starlink.txt`), or run `sudo starlink-update install` over SSH.
+A read-only SD card can't take updates until read-only mode is off.
+
+| Task | Command |
+|---|---|
+| See the updater's state | `starlink-update status` |
+| Check now | `sudo starlink-update check` |
+| Install the latest release | `sudo starlink-update install` |
+| Follow an update | `journalctl -u starlink-update -f` |
+
+**Publishing a release:** set the new number in `VERSION` (and `AGENT_VERSION` in the
+agent and `VERSION` in the InControl connector; a test checks they match), merge to
+`main`, then push a tag `v<VERSION>`. The workflow refuses a tag that doesn't match
+`VERSION`, and attaches the update bundle and the SD card image to the release.
 
 ## Manual setup: everything on one Pi 5
 

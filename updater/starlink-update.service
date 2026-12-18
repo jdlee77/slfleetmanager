@@ -1,0 +1,11 @@
+[Unit]
+Description=Starlink fleet software update (requests from the dashboard)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/starlink-update request
+TimeoutStartSec=30min
+# Runs as root: it installs software. It only acts on a request file the
+# dashboard writes, and only installs a release whose SHA-256 matches.

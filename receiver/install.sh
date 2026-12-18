@@ -12,6 +12,7 @@ install -d -m 755 /opt/starlink-receiver
 install -m 755 "$HERE/starlink_receiver.py" /opt/starlink-receiver/starlink_receiver.py
 install -d -m 755 /opt/starlink-receiver/web
 install -m 644 "$HERE"/web/* /opt/starlink-receiver/web/
+[[ -f "$HERE/../VERSION" ]] && install -m 644 "$HERE/../VERSION" /opt/starlink-receiver/VERSION
 install -d -m 750 -o root -g starlink-receiver /etc/starlink-receiver
 if [[ ! -s /etc/starlink-receiver/tokens.txt ]]; then
   TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
@@ -20,7 +21,11 @@ if [[ ! -s /etc/starlink-receiver/tokens.txt ]]; then
   chmod 640 /etc/starlink-receiver/tokens.txt
   echo "Agent token (put this in each agent's config.toml): $TOKEN"
 fi
-install -m 644 "$HERE/starlink-receiver.service" /etc/systemd/system/starlink-receiver.service
+UNIT=/etc/systemd/system/starlink-receiver.service
+OLD_HOST=""   # keep the listen address the wizard chose (an update mustn't cut off the dashboard)
+[[ -f $UNIT ]] && OLD_HOST="$(grep -oE -- '--host [0-9.]+' "$UNIT" | head -1 | cut -d' ' -f2 || true)"
+install -m 644 "$HERE/starlink-receiver.service" "$UNIT"
+[[ -n $OLD_HOST ]] && sed -i -E "s/--host [0-9.]+/--host $OLD_HOST/" "$UNIT"
 systemctl daemon-reload
 systemctl enable --now starlink-receiver.service
 echo "Receiver listening on 127.0.0.1:8080. Put HTTPS in front of it (see README)."

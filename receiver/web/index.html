@@ -19,6 +19,7 @@
   <div class="top-right">
     <span id="freshness" class="fresh" role="status" aria-live="polite"></span>
     <button id="refresh" class="btn" type="button" title="Refresh now">Refresh</button>
+    <a id="admin-link" class="btn" href="#admin">Admin</a>
     <details class="menu">
       <summary class="btn">Export</summary>
       <div class="menu-list">
@@ -34,6 +35,20 @@
 <div id="banner" class="banner" hidden></div>
 
 <main>
+  <section id="admin" class="admin" hidden aria-labelledby="admin-title">
+    <div class="admin-head">
+      <h2 id="admin-title">Admin</h2>
+      <a class="btn" href="#">Back to the dashboard</a>
+    </div>
+    <div class="admin-grid">
+      <div class="card" id="adm-software"></div>
+      <div class="admin-side">
+        <div class="card" id="adm-system"></div>
+        <div class="card" id="adm-agents"></div>
+      </div>
+    </div>
+  </section>
+
   <section class="kpis" id="kpis" aria-label="Fleet summary"></section>
 
   <section class="grid-main">

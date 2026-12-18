@@ -28,7 +28,9 @@ TITLE="Starlink fleet setup"
 # ---------------------------------------------------------------- answers (defaults)
 MODE="" SITE="" REGION="" DISH_NAME="" INTERVAL="60" RECEIVER_URL="" TOKEN=""
 LISTEN="local" FIREWALL="no" USE_TAILSCALE="no" TS_AUTHKEY="" READONLY="no" WIFI_SSID=""
-LOCATION="" GPS="no"   # fixed "lat, lon" for the map, and whether a USB GPS is plugged in
+LOCATION="" GPS="no"
+AUTO_UPDATE="no" GH_TOKEN=""   # software updates; the token is never saved in the answers file
+UPDATE_TOKEN=/etc/starlink-update/token   # fixed "lat, lon" for the map, and whether a USB GPS is plugged in
 DASHBOARD="yes" DASH_PW=""   # the password itself is never saved, only its hash
 
 # ---------------------------------------------------------------- output + UI
@@ -152,7 +154,7 @@ save_answers() {
   install -d -m 700 "$(dirname "$ANSWERS")"
   (
     umask 077   # in a subshell, so files installed later keep normal permissions
-    for v in MODE SITE REGION DISH_NAME INTERVAL RECEIVER_URL TOKEN LISTEN FIREWALL USE_TAILSCALE READONLY WIFI_SSID DASHBOARD LOCATION GPS; do
+    for v in MODE SITE REGION DISH_NAME INTERVAL RECEIVER_URL TOKEN LISTEN FIREWALL USE_TAILSCALE READONLY WIFI_SSID DASHBOARD LOCATION GPS AUTO_UPDATE; do
       printf '%s=%q\n' "$v" "${!v}"
     done >"$ANSWERS"
   )
@@ -339,6 +341,17 @@ q_tailscale() {
   fi
 }
 
+q_updates() {
+  if ui_yesno "Software updates" "Install new releases from GitHub automatically?\n\nThis Pi checks GitHub once a day either way. With automatic updates on, it installs a new release by itself and rolls back if the services don't come back. With them off, the dashboard's Admin page shows the update and you install it with one click.\n\nRead-only SD cards can't take updates until read-only mode is turned off." "${AUTO_UPDATE:-no}"; then
+    AUTO_UPDATE=yes
+  else
+    AUTO_UPDATE=no
+  fi
+  local have=""
+  [[ -s "$UPDATE_TOKEN" ]] && have="\n\nA token is already saved. Leave blank to keep it."
+  GH_TOKEN="$(ui_password "GitHub access" "The project's GitHub repository is private, so this Pi needs a read-only access token to see its releases.\n\nOn github.com: Settings, Developer settings, Fine-grained tokens, Generate new token. Pick only this repository, and under Repository permissions set Contents to Read-only.\n\nPaste it here, or leave blank to add it later on the Admin page.$have")" || abort
+}
+
 q_readonly() {
   [[ "$MODE" == receiver ]] && { READONLY=no; return; }
   if ui_yesno "Read-only SD card" "Make the SD card read-only?\n\nRecommended for a Pi left unattended at a site: it protects the card from sudden power loss.\n\nTrade-offs: readings queued during a link outage are lost if power also fails, and changing settings later means turning it off first (run this wizard again).\n\nNeeds a reboot at the end." "${READONLY:-no}"; then
@@ -365,7 +378,8 @@ q_confirm() {
     s+="  Location:  ${LOCATION:-from the dish}$( [[ "$GPS" == yes ]] && echo ", USB GPS first")\n"
     s+="  Read-only: $READONLY\n"
   fi
-  s+="  Tailscale: $USE_TAILSCALE\n\nInstall now?"
+  s+="  Tailscale: $USE_TAILSCALE\n"
+  s+="  Updates:   $( [[ "$AUTO_UPDATE" == yes ]] && echo automatic || echo "from the Admin page")\n\nInstall now?"
   ui_yesno "Confirm" "$s" || abort
 }
 
@@ -426,6 +440,19 @@ install_gps() {  # gpsd finds most USB GPS receivers by itself
   fi
   run systemctl enable --now gpsd.socket
   run systemctl restart gpsd
+}
+
+install_updater() {
+  if [[ -n "$GH_TOKEN" ]]; then
+    if [[ "$DRY_RUN" == 1 ]]; then log "would save the GitHub token"
+    else install -d -m 700 /etc/starlink-update; (umask 077; printf '%s\n' "$GH_TOKEN" >"$UPDATE_TOKEN"); fi
+  fi
+  if [[ "$DRY_RUN" != 1 && ! -f /etc/starlink-update/config.toml ]]; then
+    install -d -m 700 /etc/starlink-update
+    install -m 600 "$HERE/updater/config.example.toml" /etc/starlink-update/config.toml
+  fi
+  run sed -i -E "s/^auto_install = .*/auto_install = $( [[ "$AUTO_UPDATE" == yes ]] && echo true || echo false )/" /etc/starlink-update/config.toml
+  run "$HERE/updater/install.sh"
 }
 
 install_agent() {
@@ -588,6 +615,7 @@ unattended_answers() {  # read answers from a file (written by the SD card image
     log "ignoring LAT/LON: '$LOCATION' isn't a valid position"; LOCATION=""
   fi
   GPS="${GPS,,}"; [[ "$GPS" == yes ]] || GPS=no
+  AUTO_UPDATE="${AUTO_UPDATE,,}"; [[ "$AUTO_UPDATE" == yes ]] || AUTO_UPDATE=no
   if [[ "$MODE" == agent ]]; then
     [[ -n "$RECEIVER_URL" && -n "$TOKEN" ]] || abort "A field Pi (ROLE=agent) needs RECEIVER_URL and TOKEN."
     DASHBOARD=no
@@ -636,6 +664,7 @@ main() {
       install_tailscale
     fi
     [[ "$MODE" == agent ]] && q_receiver_target
+    q_updates
     q_readonly
     q_confirm
   fi
@@ -647,12 +676,14 @@ main() {
   [[ "$USE_TAILSCALE" == yes ]] && STEPS=$((STEPS + 1))
   [[ "$READONLY" == yes ]] && STEPS=$((STEPS + 1))
   [[ "$MODE" == agent || "$MODE" == all ]] && STEPS=$((STEPS + 1))
+  STEPS=$((STEPS + 1))   # updater
 
   progress "Keeping a copy of the setup files in $KEEP_DIR"
   keep_package
   if [[ "$USE_TAILSCALE" == yes ]]; then progress "Setting up Tailscale"; install_tailscale; fi
   if [[ "$MODE" != agent ]]; then progress "Installing the receiver"; install_receiver; fi
   if [[ "$MODE" != receiver ]]; then progress "Installing the agent (this takes a few minutes)"; install_agent; fi
+  progress "Setting up software updates"; install_updater
   save_answers
   verify
   if [[ "$READONLY" == yes ]]; then progress "Turning on read-only mode"; enable_readonly; fi

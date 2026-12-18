@@ -18,6 +18,9 @@ With --dashboard-password-file, it also serves a web dashboard for people:
     GET  /ui/data.json         everything the dashboard shows
     GET  /ui/series.json       one terminal's readings, ?terminal=ID&hours=6
     GET  /ui/export/<name>.csv the four CSV files, for download
+    GET  /ui/admin.json        software version and updates, this machine's health, field Pi versions
+    POST /ui/admin             ask the updater to {"action": "check"}, {"action": "install", "tag"},
+                               {"action": "settings", "auto_install"} or {"action": "token", "token"}
     POST /ui/location          pin a terminal on the map: {"terminal_id", "lat", "lon"},
                                or {"terminal_id", "clear": true} to remove the pin
 These take a browser sign-in (HTTP Basic, user "admin") with the dashboard
@@ -42,8 +45,13 @@ import io
 import json
 import logging
 import os
+import platform
+import re
 import secrets
+import shutil
+import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -59,6 +67,20 @@ DEGRADED_DROP_RATE = 0.05     # fraction of pings lost
 STALE_AFTER_INTERVALS = 3     # missed check-ins before a terminal is marked offline
 RETENTION_DAYS = 8
 MAX_BODY = 5 * 1024 * 1024
+
+
+def _read_version() -> str:
+    for p in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION"),
+              os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VERSION")):
+        try:
+            with open(p) as f:
+                return f.read().strip()
+        except OSError:
+            pass
+    return "0.3.0"
+
+
+RECEIVER_VERSION = _read_version()
 
 UPDATE_STATES = {
     "IDLE": "Up to date", "FETCHING": "Downloading", "PRE_CHECK": "Installing", "WRITING": "Installing",
@@ -85,7 +107,7 @@ CREATE TABLE IF NOT EXISTS terminals (
   hardware TEXT, software_version TEXT, update_state TEXT, alerts TEXT, uptime_s REAL,
   status TEXT, cause TEXT, latency_ms REAL, downlink_mbps REAL, uplink_mbps REAL, obstruction_pct REAL,
   interval_s INTEGER, last_reading_ts TEXT, last_seen_ts TEXT, plan TEXT, data_allowance_gb REAL,
-  loc_source TEXT, loc_ts TEXT, pin_lat REAL, pin_lon REAL, pin_ts TEXT);
+  loc_source TEXT, loc_ts TEXT, pin_lat REAL, pin_lon REAL, pin_ts TEXT, agent_version TEXT);
 CREATE TABLE IF NOT EXISTS outages (
   id INTEGER PRIMARY KEY, terminal_id TEXT NOT NULL, start TEXT NOT NULL, end TEXT, cause TEXT);
 CREATE TABLE IF NOT EXISTS events (
@@ -97,7 +119,7 @@ CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 
 
 NEW_TERMINAL_COLUMNS = [("loc_source", "TEXT"), ("loc_ts", "TEXT"), ("pin_lat", "REAL"),
-                        ("pin_lon", "REAL"), ("pin_ts", "TEXT")]
+                        ("pin_lon", "REAL"), ("pin_ts", "TEXT"), ("agent_version", "TEXT")]
 # Where a reported position came from (the reading's "loc_source"); a map pin is "map".
 LOCATION_SOURCES = {"dish": "Dish GPS", "gps": "GPS on the Pi", "router": "Router GPS",
                     "fixed": "Fixed in settings", "map": "Pinned on the map"}
@@ -224,6 +246,7 @@ class Store:
 
         fields = {
             "name": name, "site": agent.get("site"), "region": agent.get("region"), "agent_id": agent.get("agent_id"),
+            "agent_version": str(agent.get("version") or "")[:40] or None,
             "status": status, "cause": cause, "last_reading_ts": ts,
             "interval_s": r.get("interval_s") or agent.get("interval_s") or 60,
             "latency_ms": r.get("latency_ms") if r.get("reachable") else None,
@@ -262,6 +285,13 @@ class Store:
             else:
                 self._event(ts, tid, "Location pinned", f"Set on the map at {lat:.5f}, {lon:.5f}", "info")
         return True
+
+    def agent_rows(self) -> list[dict]:
+        """One row per agent (field Pi or connector): its version and when it last sent."""
+        rows = self.db.execute(
+            "SELECT agent_id, MAX(site) AS site, MAX(agent_version) AS version, MAX(last_reading_ts) AS last_reading, "
+            "COUNT(*) AS terminals FROM terminals WHERE agent_id IS NOT NULL GROUP BY agent_id ORDER BY site, agent_id")
+        return [dict(r) for r in rows]
 
     # ------------------------------------------------------------ housekeeping
     def mark_stale(self) -> None:
@@ -512,9 +542,116 @@ class Dashboard:
         return self._cache[name]
 
 
-def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = None):
+class Admin:
+    """The dashboard's Admin page: reads the updater's status and hands it requests.
+
+    The receiver never installs anything itself. It writes a small request file
+    in its own state folder; starlink-update.path sees it and runs the updater
+    (as root), which writes status.json back for this page to show."""
+
+    ACTIONS = {"check", "install", "settings", "token"}
+
+    def __init__(self, request_path: str, status_path: str = "/var/lib/starlink-update/status.json"):
+        self.request_path = request_path
+        self.status_path = status_path
+
+    def status(self) -> dict:
+        try:
+            with open(self.status_path) as f:
+                st = json.load(f)
+        except FileNotFoundError:
+            st = {"state": "missing", "message": "The updater isn't installed on this machine. Run the setup wizard again "
+                                                 "(sudo /opt/starlink-setup/wizard.sh) to add it."}
+        except (OSError, ValueError):
+            st = {"state": "error", "message": "Can't read the updater's status."}
+        st.pop("token", None)
+        st["request_pending"] = os.path.exists(self.request_path)
+        return st
+
+    def request(self, body: dict) -> str | None:
+        """Validate and queue a request. Returns an error message, or None."""
+        action = body.get("action")
+        if action not in self.ACTIONS:
+            return "unknown action"
+        req = {"action": action, "at": iso(now_utc())}
+        if action == "install":
+            tag = body.get("tag")
+            if not isinstance(tag, str) or not re.fullmatch(r"v?\d+(\.\d+){0,3}[A-Za-z0-9.\-]*", tag):
+                return "tag is required"
+            req["tag"] = tag
+        elif action == "settings":
+            if not isinstance(body.get("auto_install"), bool):
+                return "auto_install must be true or false"
+            req["auto_install"] = body["auto_install"]
+        elif action == "token":
+            tok = body.get("token")
+            if not isinstance(tok, str) or (tok and not re.fullmatch(r"[A-Za-z0-9_\-]{20,255}", tok.strip())):
+                return "that doesn't look like a GitHub token"
+            req["token"] = tok.strip()
+        if os.path.exists(self.request_path):
+            return "the updater is still busy with the last request"
+        tmp = self.request_path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(req, f)
+        os.replace(tmp, self.request_path)
+        return None
+
+
+def system_info() -> dict:
+    """This machine's health, from /proc and /sys. Fields it can't read are left out."""
+    info = {"hostname": socket.gethostname(), "receiver_version": RECEIVER_VERSION, "kernel": platform.release()}
+    def read(path):
+        try:
+            with open(path) as f:
+                return f.read()
+        except OSError:
+            return None
+    if (osr := read("/etc/os-release")) and (m := re.search(r'^PRETTY_NAME="?([^"\n]+)', osr, re.M)):
+        info["os"] = m.group(1)
+    if model := read("/proc/device-tree/model"):
+        info["model"] = model.strip("\x00\n ")
+    if up := read("/proc/uptime"):
+        info["uptime_s"] = int(float(up.split()[0]))
+    try:
+        info["load"] = [round(x, 2) for x in os.getloadavg()]
+        info["cpus"] = os.cpu_count()
+    except OSError:
+        pass
+    if mem := read("/proc/meminfo"):
+        kv = {k: int(v.split()[0]) for k, v in (line.split(":", 1) for line in mem.splitlines() if ":" in line)}
+        if "MemTotal" in kv:
+            info["mem_total_mb"] = kv["MemTotal"] // 1024
+            info["mem_available_mb"] = kv.get("MemAvailable", 0) // 1024
+    try:
+        du = shutil.disk_usage("/")
+        info["disk_total_gb"], info["disk_free_gb"] = round(du.total / 1e9, 1), round(du.free / 1e9, 1)
+    except OSError:
+        pass
+    if t := read("/sys/class/thermal/thermal_zone0/temp"):
+        try:
+            info["cpu_temp_c"] = round(int(t) / 1000, 1)
+        except ValueError:
+            pass
+    if mounts := read("/proc/mounts"):
+        info["read_only"] = any(line.split()[1:3] == ["/", "overlay"] for line in mounts.splitlines() if len(line.split()) > 2)
+    services = {}
+    for svc in ("starlink-receiver", "starlink-agent", "starlink-incontrol", "starlink-update.path",
+                "starlink-update-check.timer", "tailscaled"):
+        try:
+            state = subprocess.run(["systemctl", "is-active", svc], capture_output=True, text=True, timeout=5).stdout.strip()
+            enabled = subprocess.run(["systemctl", "is-enabled", svc], capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            break  # no systemd here
+        if svc == "starlink-receiver" or state not in ("inactive", "unknown", "") or enabled == "enabled":
+            services[svc] = state or "unknown"
+    info["services"] = services
+    return info
+
+
+def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = None, admin: Admin | None = None):
     class Handler(BaseHTTPRequestHandler):
-        server_version = "starlink-receiver/0.2"
+        server_version = f"starlink-receiver/{RECEIVER_VERSION}"
 
         def log_message(self, fmt, *args):
             log.debug("%s %s", self.address_string(), fmt % args)
@@ -583,6 +720,12 @@ def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = N
             if path == "/ui/data.json":
                 with store.lock:
                     body = json.dumps(store.dashboard(), separators=(",", ":"))
+                return self._send(200, body, "application/json")
+            if path == "/ui/admin.json" and admin is not None:
+                with store.lock:
+                    agents = store.agent_rows()
+                body = json.dumps({"update": admin.status(), "system": system_info(), "agents": agents},
+                                  separators=(",", ":"))
                 return self._send(200, body, "application/json")
             if path == "/ui/series.json":
                 q = parse_qs(url.query)
@@ -655,7 +798,27 @@ def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = N
             log.info("location for %s %s", tid, "cleared" if lat is None else f"pinned at {lat}, {lon}")
             self._send(200, json.dumps({"ok": True}) + "\n", "application/json")
 
+        def _post_admin(self):
+            if dashboard is None or admin is None:
+                return self._send(404, "not found\n")
+            if not self._person_ok():
+                return
+            if not self._same_origin():
+                return self._send(403, "forbidden\n")
+            body = self._read_json()
+            if body is None:
+                return
+            if not isinstance(body, dict):
+                return self._send(400, "expected an object\n")
+            err = admin.request(body)
+            if err:
+                return self._send(409 if "busy" in err else 400, err + "\n")
+            log.info("admin: %s requested from %s", body.get("action"), self.client_address[0])
+            self._send(202, json.dumps({"queued": True}) + "\n", "application/json")
+
         def do_POST(self):
+            if self.path == "/ui/admin":
+                return self._post_admin()
             if self.path == "/ui/location":
                 return self._post_location()
             if self.path != "/v1/readings":
@@ -693,6 +856,8 @@ def main():
     p.add_argument("--token-file", required=True, help="file with one agent token per line")
     p.add_argument("--dashboard-password-file", help="turn on the web dashboard; file made by 'hash-password'")
     p.add_argument("--web-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "web"))
+    p.add_argument("--update-status", default="/var/lib/starlink-update/status.json",
+                   help="the updater's status file, shown on the Admin page")
     p.add_argument("--verbose", "-v", action="store_true")
     a = p.parse_args()
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -723,7 +888,8 @@ def main():
                 log.exception("housekeeping failed")
 
     threading.Thread(target=housekeeping, daemon=True).start()
-    srv = ThreadingHTTPServer((a.host, a.port), make_handler(store, tokens, dashboard))
+    admin = Admin(os.path.join(os.path.dirname(os.path.abspath(a.db)), "update-request.json"), a.update_status)
+    srv = ThreadingHTTPServer((a.host, a.port), make_handler(store, tokens, dashboard, admin))
     log.info("listening on %s:%d, db=%s", a.host, a.port, a.db)
     srv.serve_forever()
 
