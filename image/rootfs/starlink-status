@@ -4,7 +4,8 @@
 host="$(hostname)"; ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
 echo "Starlink fleet on $host"
 if [[ -f /var/lib/starlink-setup/firstboot-done ]]; then echo "  First-boot setup: done"
-elif systemctl is-active --quiet starlink-firstboot; then echo "  First-boot setup: running (follow it: journalctl -u starlink-firstboot -f)"
+elif [[ "$(systemctl is-active starlink-firstboot 2>/dev/null)" =~ ^(active|activating)$ ]]; then
+  echo "  First-boot setup: running (follow it: journalctl -u starlink-firstboot -f)"
 else echo "  First-boot setup: NOT finished. See /var/log/starlink-setup.log; it retries at the next boot."; fi
 for s in starlink-agent starlink-receiver; do
   systemctl list-unit-files "$s.service" >/dev/null 2>&1 && printf '  %-18s %s\n' "$s:" "$(systemctl is-active "$s" 2>/dev/null)"
