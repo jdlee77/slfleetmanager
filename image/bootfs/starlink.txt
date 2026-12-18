@@ -1,0 +1,44 @@
+# Starlink fleet setup
+# ====================
+# Edit this file before the Pi's first boot. On Windows it's on the drive
+# called "bootfs" once the SD card is written. Save it as plain text.
+#
+# Lines starting with # are notes. Write each setting as NAME=value, with no
+# quotes needed. Passwords and keys are removed from this file once set up.
+
+# What this Pi does:
+#   all   = watches a dish and keeps the fleet data, with its own web
+#           dashboard (one site, or trying it out: start here)
+#   agent = watches a dish and reports to a central receiver elsewhere
+ROLE=all
+
+# How this site and dish appear on the dashboard
+SITE=Home
+REGION=
+DISH_NAME=Starlink
+
+# Seconds between readings (10 to 3600)
+INTERVAL=60
+
+# Web dashboard password, at least 8 characters (ROLE=all only).
+# Leave it blank and one is made for you: log in over SSH and run
+#   sudo starlink-status
+# to see it.
+DASHBOARD_PASSWORD=
+
+# Field Pi only (ROLE=agent): the receiver's address and token, as the
+# receiver's setup wizard showed them.
+RECEIVER_URL=
+TOKEN=
+
+# Wi-Fi, only if you didn't set it in Raspberry Pi Imager. Use the Starlink
+# router's network (or the Mini's). Ethernet to the router needs nothing here.
+WIFI_SSID=
+WIFI_PASSWORD=
+WIFI_COUNTRY=US
+
+# Optional Tailscale auth key (tskey-...) for remote access. Needs internet.
+TAILSCALE_AUTHKEY=
+
+# yes = make the SD card read-only once set up (for a Pi left at a site)
+READONLY=no

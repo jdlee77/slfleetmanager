@@ -14,6 +14,7 @@ CSV files the fleet dashboard prototype uses.
 | `agent/` | The agent, its config template, systemd service and Pi installer |
 | `receiver/` | The central receiver (Python standard library only), its service and installer |
 | `receiver/web/` | The web dashboard the receiver serves (no outside libraries or downloads) |
+| `image/` | Builds a ready-made SD card image for Raspberry Pi Imager (see `image/README.md`) |
 | `tests/` | End-to-end tests with a fake dish: `python3 -m unittest discover -s tests -v` |
 
 ## What the agent collects
@@ -26,7 +27,14 @@ state, time since reboot, and location (if you allow it in the Starlink app).
 The dish does not report data usage or plan. Those come from the Starlink
 Management API, or you can add them to the receiver's `terminals` table yourself.
 
-## Easiest: the setup wizard
+## Easiest: the ready-made SD card
+
+Write the Starlink fleet image with Raspberry Pi Imager, fill in `starlink.txt`
+on the card, and boot: the Pi sets itself up, dashboard included. See
+[`image/README.md`](image/README.md). The image is built by the "Build SD card
+image" workflow in the Actions tab.
+
+## Or: the setup wizard on an existing Pi
 
 Copy `dist/starlink-setup.sh` to the Pi (or server) and run it:
 

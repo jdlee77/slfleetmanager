@@ -41,8 +41,11 @@ run() {  # run a command, logging it; in DRY_RUN only log it
   "$@" >>"$LOG" 2>&1
 }
 
+UNATTENDED=0 UNATTENDED_FILE=""
+if [[ "${1:-}" == "--unattended" ]]; then UNATTENDED=1 UNATTENDED_FILE="${2:-}"; fi
+
 TUI=0
-if [[ -z "${NO_TUI:-}" ]] && command -v whiptail >/dev/null && [[ -t 0 && -t 1 ]]; then TUI=1; fi
+if [[ $UNATTENDED == 0 && -z "${NO_TUI:-}" ]] && command -v whiptail >/dev/null && [[ -t 0 && -t 1 ]]; then TUI=1; fi
 H=20 W=72
 
 ui_msg() {  # title text
@@ -99,12 +102,23 @@ ui_menu() {  # title text default tag item [tag item...] -> prints tag
   printf '%s' "${tags[$((a - 1))]}"
 }
 
+if [[ $UNATTENDED == 1 ]]; then
+  # First-boot mode: no questions. Messages go to the log and stderr; yes/no takes its default.
+  ui_msg() { log "[$1] $2"; printf '%s: %b\n' "$1" "$2" >&2; }
+  ui_info() { log "[$1] $2"; }
+  ui_yesno() { log "[$1] $2 -> ${3:-yes}"; [[ "${3:-yes}" == yes ]]; }
+  ui_input() { printf '%s' "$3"; }
+  ui_password() { return 1; }
+  ui_menu() { printf '%s' "$3"; }
+fi
+
 abort() { ui_msg "$TITLE" "Setup stopped. Nothing else was changed.${1:+\n\n$1}"; exit 1; }
 
 # ---------------------------------------------------------------- checks
 
 dish_reachable() { [[ "$DRY_RUN" == 1 && -n "${DRY_DISH:-}" ]] && return "$DRY_DISH"; timeout 3 bash -c "</dev/tcp/${DISH_TARGET%:*}/${DISH_TARGET#*:}" 2>/dev/null; }
 have_internet() { [[ "$DRY_RUN" == 1 ]] && return 0; curl -fsS -m 8 -o /dev/null https://pypi.org/simple/pip/; }
+have_wheels() { compgen -G "$HERE/wheels/starlink_grpc_core-*.whl" >/dev/null; }
 on_wifi_ssh() { [[ -n "${SSH_CONNECTION:-}" ]] && command -v nmcli >/dev/null && grep -q '^wifi:connected' <<<"$(nmcli -t -f TYPE,STATE dev 2>/dev/null)"; }
 receiver_base() { printf '%s' "${RECEIVER_URL%/v1/readings}"; }
 
@@ -135,12 +149,12 @@ load_answers() {
 save_answers() {
   [[ "$DRY_RUN" == 1 ]] && { log "would save answers"; return; }
   install -d -m 700 "$(dirname "$ANSWERS")"
-  umask 077
-  {
+  (
+    umask 077   # in a subshell, so files installed later keep normal permissions
     for v in MODE SITE REGION DISH_NAME INTERVAL RECEIVER_URL TOKEN LISTEN FIREWALL USE_TAILSCALE READONLY WIFI_SSID DASHBOARD; do
       printf '%s=%q\n' "$v" "${!v}"
-    done
-  } >"$ANSWERS"
+    done >"$ANSWERS"
+  )
 }
 
 q_welcome() {
@@ -327,9 +341,10 @@ STEP=0 STEPS=0
 progress() { STEP=$((STEP + 1)); ui_info "Installing ($STEP of $STEPS)" "$1\n\nDetails are written to $LOG"; log "== $1"; }
 
 keep_package() {  # keep a copy so the wizard can be rerun and export-csv stays available
-  [[ "$HERE" == "$KEEP_DIR" ]] && return
-  run install -d -m 755 "$KEEP_DIR"
-  run cp -R "$HERE/." "$KEEP_DIR/"
+  if [[ "$HERE" != "$KEEP_DIR" ]]; then
+    run install -d -m 755 "$KEEP_DIR"
+    run cp -R "$HERE/." "$KEEP_DIR/"
+  fi
   run install -m 755 "$HERE/export-csv.sh" /usr/local/bin/starlink-export
 }
 
@@ -360,6 +375,7 @@ set_dashboard_password() {
   ( umask 027; printf '%s\n' "$hash" >"$DASH_PW_FILE" )
   chown root:starlink-receiver "$DASH_PW_FILE"
   chmod 640 "$DASH_PW_FILE"
+  rm -f /etc/starlink-setup/dashboard-password   # a password made at first boot is no longer the current one
 }
 
 install_agent() {
@@ -495,12 +511,37 @@ finish() {
   s+="Change settings:  sudo $KEEP_DIR/wizard.sh"
   ui_msg "Setup complete" "$s"
   if [[ $TUI == 1 ]]; then printf '%b\n' "$s"; fi   # leave it on screen after the dialog closes
-  if [[ "$READONLY" == yes ]]; then
+  if [[ "$READONLY" == yes && $UNATTENDED == 0 ]]; then
     if ui_yesno "Reboot" "Read-only mode takes effect after a reboot.\n\nReboot now?"; then run reboot; fi
   fi
 }
 
 # ---------------------------------------------------------------- main
+
+unattended_answers() {  # read answers from a file (written by the SD card image's first-boot service)
+  [[ -f "$UNATTENDED_FILE" ]] || { echo "Usage: wizard.sh --unattended ANSWERS_FILE" >&2; exit 2; }
+  # shellcheck disable=SC1090
+  source "$UNATTENDED_FILE"
+  MODE="${MODE:-all}" DISH_NAME="${DISH_NAME:-Starlink}" INTERVAL="${INTERVAL:-60}" DASHBOARD="${DASHBOARD:-yes}"
+  case "$MODE" in all|agent) ;; *) abort "MODE must be all or agent for an unattended install, not '$MODE'." ;; esac
+  [[ -n "$SITE" ]] || abort "SITE is empty."
+  [[ "$INTERVAL" =~ ^[0-9]+$ ]] && (( INTERVAL >= 10 && INTERVAL <= 3600 )) || abort "INTERVAL must be 10 to 3600 seconds."
+  if [[ "$MODE" == agent ]]; then
+    [[ -n "$RECEIVER_URL" && -n "$TOKEN" ]] || abort "A field Pi (ROLE=agent) needs RECEIVER_URL and TOKEN."
+    DASHBOARD=no
+  else
+    if [[ "$DASHBOARD" == yes ]]; then LISTEN=lan; else LISTEN=local; fi
+    [[ "$DASHBOARD" != yes || -n "$DASH_PW" || -s "$DASH_PW_FILE" ]] || abort "The dashboard needs a password."
+    [[ -z "$DASH_PW" || ${#DASH_PW} -ge 8 ]] || abort "The dashboard password must be at least 8 characters."
+  fi
+  USE_TAILSCALE=no
+  [[ -n "$TS_AUTHKEY" ]] && USE_TAILSCALE=yes
+  if ! have_wheels && ! have_internet; then abort "No internet and no bundled packages: can't install the agent."; fi
+  if [[ "$USE_TAILSCALE" == yes ]] && ! have_internet; then
+    log "no internet: skipping Tailscale"; USE_TAILSCALE=no
+  fi
+  log "unattended: mode=$MODE site=$SITE dish=$DISH_NAME dashboard=$DASHBOARD tailscale=$USE_TAILSCALE readonly=$READONLY"
+}
 
 main() {
   if [[ $EUID -ne 0 && "$DRY_RUN" != 1 ]]; then echo "Run with sudo:  sudo $0" >&2; exit 1; fi
@@ -511,27 +552,31 @@ main() {
   done
   load_answers
 
-  q_welcome
-  [[ "$DRY_RUN" == 1 ]] || disable_readonly_if_on
-  if [[ "$(uname -m)" != aarch64 && "$(uname -m)" != x86_64 ]]; then
-    ui_yesno "Operating system" "This system is $(uname -m). The agent needs a 64-bit OS (Raspberry Pi OS 64-bit).\n\nContinue anyway?" no || abort
-  fi
-  if ! have_internet; then
-    abort "This machine can't reach the internet, which the install needs. Check its network and try again."
-  fi
+  if [[ $UNATTENDED == 1 ]]; then
+    unattended_answers
+  else
+    q_welcome
+    [[ "$DRY_RUN" == 1 ]] || disable_readonly_if_on
+    if [[ "$(uname -m)" != aarch64 && "$(uname -m)" != x86_64 ]]; then
+      ui_yesno "Operating system" "This system is $(uname -m). The agent needs a 64-bit OS (Raspberry Pi OS 64-bit).\n\nContinue anyway?" no || abort
+    fi
+    if ! have_internet && ! { [[ "$MODE" != receiver ]] && have_wheels; }; then
+      abort "This machine can't reach the internet, which the install needs. Check its network and try again."
+    fi
 
-  q_mode
-  if [[ "$MODE" != receiver ]]; then q_site; q_dish_network; fi
-  if [[ "$MODE" == receiver ]]; then q_listen; fi
-  q_dashboard
-  q_tailscale
-  if [[ "$MODE" == agent && "$USE_TAILSCALE" == yes ]] && ! tailscale_ready; then
-    ui_msg "Tailscale first" "Tailscale will be set up first, so this Pi can reach the receiver to test it."
-    install_tailscale
+    q_mode
+    if [[ "$MODE" != receiver ]]; then q_site; q_dish_network; fi
+    if [[ "$MODE" == receiver ]]; then q_listen; fi
+    q_dashboard
+    q_tailscale
+    if [[ "$MODE" == agent && "$USE_TAILSCALE" == yes ]] && ! tailscale_ready; then
+      ui_msg "Tailscale first" "Tailscale will be set up first, so this Pi can reach the receiver to test it."
+      install_tailscale
+    fi
+    [[ "$MODE" == agent ]] && q_receiver_target
+    q_readonly
+    q_confirm
   fi
-  [[ "$MODE" == agent ]] && q_receiver_target
-  q_readonly
-  q_confirm
   save_answers
 
   STEPS=2

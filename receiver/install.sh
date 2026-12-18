@@ -3,6 +3,7 @@
 #   sudo ./install.sh
 # Creates a first agent token and prints it.
 set -euo pipefail
+umask 022   # the service user must be able to read what this installs
 HERE="$(cd "$(dirname "$0")" && pwd)"
 [[ $EUID -eq 0 ]] || { echo "Run with sudo." >&2; exit 1; }
 

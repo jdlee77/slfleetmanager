@@ -6,19 +6,26 @@
 #   sudo ./install.sh --readonly   also make the SD card read-only (run last,
 #                                  after config.toml is final; needs a reboot)
 set -euo pipefail
+umask 022   # the service user must be able to read what this installs
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 APP=/opt/starlink-agent
 CONF=/etc/starlink-agent
 USER_NAME=starlink-agent
 LIB_VERSION="starlink-grpc-core==1.3.1"   # the version this agent was written against
+# Prebuilt wheels for an offline install (the SD card image ships them here)
+WHEELS="${STARLINK_WHEELS:-$HERE/../wheels}"
 
 [[ $EUID -eq 0 ]] || { echo "Run with sudo." >&2; exit 1; }
 [[ "$(uname -m)" == "aarch64" ]] || echo "Warning: expected a 64-bit OS (aarch64), found $(uname -m)." >&2
 
-echo "==> Installing system packages"
-apt-get update -qq
-apt-get install -y -qq python3 python3-venv >/dev/null
+if python3 -c 'import venv, ensurepip' 2>/dev/null; then
+  echo "==> Python and venv already installed"
+else
+  echo "==> Installing system packages"
+  apt-get update -qq
+  apt-get install -y -qq python3 python3-venv >/dev/null
+fi
 
 echo "==> Creating service user"
 id "$USER_NAME" &>/dev/null || useradd --system --no-create-home --shell /usr/sbin/nologin "$USER_NAME"
@@ -27,8 +34,13 @@ echo "==> Installing agent to $APP"
 install -d -m 755 "$APP"
 install -m 755 "$HERE/starlink_agent.py" "$APP/starlink_agent.py"
 [[ -d "$APP/venv" ]] || python3 -m venv "$APP/venv"
-"$APP/venv/bin/pip" install -q --upgrade pip
-"$APP/venv/bin/pip" install -q "$LIB_VERSION"
+if compgen -G "$WHEELS/starlink_grpc_core-*.whl" >/dev/null; then
+  echo "    Using the bundled packages in $WHEELS (no internet needed)"
+  "$APP/venv/bin/pip" install -q --no-index --find-links "$WHEELS" "$LIB_VERSION"
+else
+  "$APP/venv/bin/pip" install -q --upgrade pip
+  "$APP/venv/bin/pip" install -q "$LIB_VERSION"
+fi
 
 echo "==> Configuration in $CONF"
 install -d -m 750 -o root -g "$USER_NAME" "$CONF"

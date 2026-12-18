@@ -1,0 +1,65 @@
+name: Build SD card image
+
+# Builds the Starlink fleet SD card image from the latest Raspberry Pi OS Lite (64-bit).
+# - Run it by hand from the Actions tab ("Run workflow"), or push to a branch that
+#   changes the image, agent, receiver or wizard: the image is kept as a download
+#   on the run's page for 14 days.
+# - Push a tag like v1.0.0: the image is also attached to a GitHub release, with a
+#   Raspberry Pi Imager repository file (starlink-os-list.json) that points at it.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+    paths:
+      - "image/**"
+      - "agent/**"
+      - "receiver/**"
+      - "wizard.sh"
+      - ".github/workflows/build-image.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq e2fsprogs mtools xz-utils python3-pip
+
+      - name: Run tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Build image
+        env:
+          RELEASE_URL: ${{ startsWith(github.ref, 'refs/tags/') && format('https://github.com/{0}/releases/download/{1}', github.repository, github.ref_name) || '' }}
+        run: image/build-image.sh
+
+      - name: Keep the image as a download
+        uses: actions/upload-artifact@v4
+        with:
+          name: starlink-fleet-image
+          path: image/out/*
+          compression-level: 0
+          retention-days: 14
+
+      - name: Attach to a release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" --title "Starlink fleet $GITHUB_REF_NAME" \
+              --notes "SD card image for Raspberry Pi 5 and 4. Write it with Raspberry Pi Imager, edit starlink.txt on the card, then boot. See image/README.md."
+          gh release upload "$GITHUB_REF_NAME" image/out/* --clobber

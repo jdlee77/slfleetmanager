@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Show the Starlink fleet setup's state on this Pi.
+[[ $EUID -eq 0 ]] || { echo "Run with sudo:  sudo starlink-status" >&2; exit 1; }
+host="$(hostname)"; ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+echo "Starlink fleet on $host"
+if [[ -f /var/lib/starlink-setup/firstboot-done ]]; then echo "  First-boot setup: done"
+elif systemctl is-active --quiet starlink-firstboot; then echo "  First-boot setup: running (follow it: journalctl -u starlink-firstboot -f)"
+else echo "  First-boot setup: NOT finished. See /var/log/starlink-setup.log; it retries at the next boot."; fi
+for s in starlink-agent starlink-receiver; do
+  systemctl list-unit-files "$s.service" >/dev/null 2>&1 && printf '  %-18s %s\n' "$s:" "$(systemctl is-active "$s" 2>/dev/null)"
+done
+if timeout 3 bash -c '</dev/tcp/192.168.100.1/9200' 2>/dev/null; then echo "  Dish:              answering at 192.168.100.1"
+else echo "  Dish:              not reachable (is this Pi on the Starlink network?)"; fi
+if [[ -s /etc/starlink-receiver/dashboard.pw ]]; then
+  echo "  Dashboard:         http://$host.local:8080/${ip:+  or  http://$ip:8080/}  (user admin)"
+  if [[ -s /etc/starlink-setup/dashboard-password ]]; then
+    echo "  Dashboard password (made at setup): $(cat /etc/starlink-setup/dashboard-password)"
+    echo "    Change it with: sudo /opt/starlink-setup/wizard.sh"
+  fi
+fi
+echo "  Logs:              journalctl -u starlink-agent -u starlink-receiver -f"
