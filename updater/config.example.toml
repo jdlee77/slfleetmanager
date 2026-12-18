@@ -1,0 +1,6 @@
+# /etc/starlink-update/config.toml (root only)
+# The GitHub repository whose releases this Pi installs.
+repo = "jdlee77/slfleetmanager"
+# true = install new releases by itself (checked daily). false = only show
+# them on the dashboard's Admin page, to install with one click.
+auto_install = false

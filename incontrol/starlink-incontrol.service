@@ -1,0 +1,32 @@
+[Unit]
+Description=Peplink InControl connector for the Starlink fleet receiver
+Wants=network-online.target
+After=network-online.target time-sync.target starlink-receiver.service
+
+[Service]
+Type=notify
+User=starlink-incontrol
+Group=starlink-incontrol
+ExecStart=/usr/bin/python3 /opt/starlink-incontrol/starlink_incontrol.py --config /etc/starlink-incontrol/config.toml
+Restart=always
+RestartSec=30
+WatchdogSec=600
+NotifyAccess=main
+# Keeps the InControl access token between restarts (token.json, mode 600)
+StateDirectory=starlink-incontrol
+StateDirectoryMode=0700
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+MemoryMax=150M
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+[Unit]
+Description=Starlink fleet first-boot setup
+Documentation=file:///boot/firmware/starlink.txt
+After=network-online.target cloud-init.target NetworkManager.service
+Wants=network-online.target
+ConditionPathExists=!/var/lib/starlink-setup/firstboot-done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/starlink-firstboot
+TimeoutStartSec=45min
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

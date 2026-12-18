@@ -1,0 +1,31 @@
+# Peplink InControl connector: /etc/starlink-incontrol/config.toml
+# Keep this file readable by root and the connector only (mode 640): it holds secrets.
+
+# How often to poll InControl, in seconds (minimum 30). InControl refreshes
+# device status about every minute, so 60 is a good choice.
+interval_s = 60
+
+# Where each router's dishes go in the dashboard:
+#   site_from   = "group"  -> the router's InControl group name (default)
+#               = "device" -> the router's own name
+#   region_from = "org"    -> the InControl organization name (default)
+#               = "none"
+site_from = "group"
+region_from = "org"
+
+[incontrol]
+# Create these in InControl 2: Account Information -> Client Application -> New Client.
+# Leave api_base as is unless you use a private InControl appliance.
+api_base = "https://api.ic.peplink.com"
+client_id = "CHANGE_ME"
+client_secret = "CHANGE_ME"
+# Only these organization IDs (as text). Empty = every organization the client can see.
+org_ids = []
+# Fetch each router's detail when its list entry has a Starlink WAN but no
+# dish data: "auto" (default), "always" or "never".
+device_detail = "auto"
+
+[receiver]
+url = "http://127.0.0.1:8080/v1/readings"
+# One of the tokens in /etc/starlink-receiver/tokens.txt
+token = "CHANGE_ME"

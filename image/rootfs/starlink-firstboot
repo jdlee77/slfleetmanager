@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# First-boot setup for the Starlink fleet SD card image.
+# Reads /boot/firmware/starlink.txt, then runs the setup wizard unattended.
+# On success it marks itself done; on failure it runs again at the next boot.
+set -uo pipefail
+
+BOOT=/boot/firmware
+CFG="$BOOT/starlink.txt"
+STATUS="$BOOT/starlink-status.txt"
+STATE=/var/lib/starlink-setup
+SETUP=/opt/starlink-setup
+LOG=/var/log/starlink-setup.log
+mkdir -p "$STATE"
+chmod 700 "$STATE"
+
+log() { printf '%s firstboot: %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG" >&2; }
+status() {  # write a note on the boot partition, readable from Windows (CRLF line ends)
+  { printf '%s\r\n' "Starlink fleet setup, $(date '+%Y-%m-%d %H:%M')"; printf '%s\r\n' "" "$@"; } >"$STATUS" 2>/dev/null || true
+}
+
+log "starting"
+status "Setting up. This takes a few minutes after the first boot."
+
+# Let cloud-init (Raspberry Pi Imager's settings: user, hostname, Wi-Fi, SSH) finish first.
+if command -v cloud-init >/dev/null; then timeout 900 cloud-init status --wait >/dev/null 2>&1 || true; fi
+
+# ---- read starlink.txt (only known names; values are taken literally, never run)
+declare -A V=()
+KEYS=" ROLE SITE REGION DISH_NAME INTERVAL DASHBOARD_PASSWORD RECEIVER_URL TOKEN WIFI_SSID WIFI_PASSWORD WIFI_COUNTRY TAILSCALE_AUTHKEY READONLY LAT LON GPS GITHUB_TOKEN AUTO_UPDATE "
+if [[ -f "$CFG" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    [[ "$line" == *=* ]] || continue
+    key="${line%%=*}"; val="${line#*=}"
+    key="${key//[[:space:]]/}"; key="${key^^}"
+    val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+    if [[ ${#val} -ge 2 && ( "${val:0:1}" == '"' && "${val: -1}" == '"' || "${val:0:1}" == "'" && "${val: -1}" == "'" ) ]]; then val="${val:1:${#val}-2}"; fi
+    [[ "$KEYS" == *" $key "* ]] && V[$key]="$val"
+  done <"$CFG"
+else
+  log "no $CFG; using defaults"
+fi
+role="${V[ROLE]:-all}"; role="${role,,}"
+readonly_ans="${V[READONLY]:-no}"; readonly_ans="${readonly_ans,,}"; [[ "$readonly_ans" == y* ]] && readonly_ans=yes || readonly_ans=no
+
+# ---- Wi-Fi from starlink.txt (if Imager didn't already connect us)
+if [[ -n "${V[WIFI_SSID]:-}" ]] && command -v nmcli >/dev/null; then
+  current="$(nmcli -t -f ACTIVE,SSID dev wifi 2>/dev/null | awk -F: '$1=="yes"{print $2; exit}')"
+  if [[ "$current" != "${V[WIFI_SSID]}" ]]; then
+    log "joining Wi-Fi ${V[WIFI_SSID]}"
+    command -v raspi-config >/dev/null && raspi-config nonint do_wifi_country "${V[WIFI_COUNTRY]:-US}" >>"$LOG" 2>&1
+    rfkill unblock wifi 2>/dev/null; nmcli radio wifi on 2>/dev/null
+    ok=0
+    for i in 1 2 3 4 5 6; do
+      nmcli dev wifi rescan >/dev/null 2>&1; sleep 5
+      if [[ -n "${V[WIFI_PASSWORD]:-}" ]]; then
+        nmcli dev wifi connect "${V[WIFI_SSID]}" password "${V[WIFI_PASSWORD]}" >>"$LOG" 2>&1 && { ok=1; break; }
+      else
+        nmcli dev wifi connect "${V[WIFI_SSID]}" >>"$LOG" 2>&1 && { ok=1; break; }
+      fi
+      log "Wi-Fi attempt $i failed"
+    done
+    [[ $ok == 1 ]] || log "could not join ${V[WIFI_SSID]}; carrying on (Ethernet may still work)"
+  fi
+fi
+
+# ---- dashboard password: given, or made here and kept root-only
+dash_pw="${V[DASHBOARD_PASSWORD]:-}"
+if [[ "$role" == all && -z "$dash_pw" && ! -s /etc/starlink-receiver/dashboard.pw ]]; then
+  dash_pw="$(python3 -c 'import secrets; print(secrets.token_urlsafe(9))')"
+  install -d -m 700 /etc/starlink-setup
+  ( umask 077; printf '%s\n' "$dash_pw" >/etc/starlink-setup/dashboard-password )
+  log "made a dashboard password; see: sudo starlink-status"
+fi
+
+# ---- answers for the wizard
+answers="$STATE/unattended.env"
+( umask 077
+  {
+    printf 'MODE=%q\n' "$role"
+    printf 'SITE=%q\n' "${V[SITE]:-Home}"
+    printf 'REGION=%q\n' "${V[REGION]:-}"
+    printf 'DISH_NAME=%q\n' "${V[DISH_NAME]:-Starlink}"
+    printf 'INTERVAL=%q\n' "${V[INTERVAL]:-60}"
+    printf 'RECEIVER_URL=%q\n' "${V[RECEIVER_URL]:-}"
+    printf 'TOKEN=%q\n' "${V[TOKEN]:-}"
+    printf 'DASHBOARD=%q\n' yes
+    printf 'DASH_PW=%q\n' "$dash_pw"
+    printf 'TS_AUTHKEY=%q\n' "${V[TAILSCALE_AUTHKEY]:-}"
+    printf 'GH_TOKEN=%q\n' "${V[GITHUB_TOKEN]:-}"
+    printf 'AUTO_UPDATE=%q\n' "${V[AUTO_UPDATE]:-no}"
+    printf 'READONLY=%q\n' "$readonly_ans"
+    printf 'WIFI_SSID=%q\n' "${V[WIFI_SSID]:-}"
+    if [[ -n "${V[LAT]:-}" && -n "${V[LON]:-}" ]]; then printf 'LOCATION=%q\n' "${V[LAT]}, ${V[LON]}"; fi
+    printf 'GPS=%q\n' "${V[GPS]:-no}"
+  } >"$answers" )
+
+log "running the setup wizard (role $role)"
+"$SETUP/wizard.sh" --unattended "$answers" >>"$LOG" 2>&1
+rc=$?
+rm -f "$answers"
+
+host="$(hostname)"
+ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+if [[ $rc -eq 0 ]]; then
+  touch "$STATE/firstboot-done"
+  # Secrets are now on the Pi; take them off the card.
+  if [[ -f "$CFG" ]]; then
+    sed -i -E 's/^([[:space:]]*(DASHBOARD_PASSWORD|WIFI_PASSWORD|TOKEN|TAILSCALE_AUTHKEY|GITHUB_TOKEN)[[:space:]]*=).*/\1/' "$CFG"
+  fi
+  lines=("Setup complete." "")
+  if grep -q 'Dish: answering' <<<"$(tail -n 40 "$LOG")"; then
+    lines+=("Dish: answering." "")
+  else
+    lines+=("Dish: not answering yet. Check the Pi is on the Starlink router's network" "(Ethernet, or Wi-Fi in starlink.txt). The agent keeps trying." "")
+  fi
+  if [[ "$role" == all ]]; then
+    lines+=("Open the dashboard from a phone or computer on the same network:" "  http://$host.local:8080/" )
+    [[ -n "$ip" ]] && lines+=("  http://$ip:8080/")
+    lines+=("Sign in as admin with your dashboard password." "")
+    [[ -s /etc/starlink-setup/dashboard-password ]] && lines+=("A password was made for you: log in with SSH and run  sudo starlink-status" "")
+  else
+    lines+=("This Pi reports to ${V[RECEIVER_URL]:-the receiver}." "")
+  fi
+  lines+=("To change settings: log in with SSH and run  sudo /opt/starlink-setup/wizard.sh")
+  status "${lines[@]}"
+  log "done"
+  if [[ "$readonly_ans" == yes ]]; then log "rebooting into read-only mode"; systemctl reboot; fi
+  exit 0
+fi
+
+reason="$(grep -E 'Setup stopped|\[.*\]' "$LOG" | tail -n 3)"
+status "Setup did NOT finish." "" "$reason" "" \
+  "Fix the settings in starlink.txt on this card, put it back in the Pi and power it on:" \
+  "setup runs again at every boot until it succeeds." "" \
+  "Full details are in /var/log/starlink-setup.log on the Pi."
+log "failed (exit $rc); will retry at next boot"
+exit 1
