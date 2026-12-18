@@ -1,0 +1,32 @@
+# Starlink field agent configuration
+# Installed to /etc/starlink-agent/config.toml (readable only by root and the agent).
+
+# Where to send readings. Use HTTPS for anything that crosses the internet.
+receiver_url = "https://fleet.example.com/v1/readings"
+
+# Shared secret; must match a line in the receiver's token file.
+# Generate one with:  python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+token = "CHANGE-ME"
+
+# How this site appears on the dashboard.
+site = "Home"
+region = "Central"
+
+# Optional: name of this agent. Defaults to the Pi's hostname.
+# agent_id = "pi-home"
+
+# Seconds between readings (minimum 10).
+interval_s = 60
+
+# Readings to hold while the link is down (20000 at 60 s is about two weeks).
+max_queued = 20000
+
+# Keep queued readings across reboots. Leave unset when the SD card is
+# read-only (overlay mode), so the queue stays in memory.
+spool_path = "/var/lib/starlink-agent/outbox.jsonl"
+
+# One [[dish]] block per terminal this Pi can reach. Every dish answers on
+# 192.168.100.1:9200, so normally one Pi watches one dish.
+[[dish]]
+name = "Gen2"
+target = "192.168.100.1:9200"

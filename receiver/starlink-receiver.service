@@ -1,0 +1,19 @@
+[Unit]
+Description=Starlink fleet receiver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=starlink-receiver
+Group=starlink-receiver
+StateDirectory=starlink-receiver
+ExecStart=/usr/bin/python3 /opt/starlink-receiver/starlink_receiver.py --db /var/lib/starlink-receiver/fleet.db --host 127.0.0.1 --port 8080 --token-file /etc/starlink-receiver/tokens.txt --dashboard-password-file /etc/starlink-receiver/dashboard.pw
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

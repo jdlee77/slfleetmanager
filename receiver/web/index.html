@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Starlink fleet</title>
+<link rel="stylesheet" href="app.css">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18 Q12 4 20 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="20" cy="6" r="2.4" fill="currentColor"/><path d="M3 21h8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    <div>
+      <h1>Starlink fleet</h1>
+      <p id="subtitle" class="muted">Loading…</p>
+    </div>
+  </div>
+  <div class="top-right">
+    <span id="freshness" class="fresh" role="status" aria-live="polite"></span>
+    <button id="refresh" class="btn" type="button" title="Refresh now">Refresh</button>
+    <details class="menu">
+      <summary class="btn">Export</summary>
+      <div class="menu-list">
+        <a href="ui/export/terminals.csv" download>terminals.csv</a>
+        <a href="ui/export/hourly.csv" download>hourly.csv</a>
+        <a href="ui/export/outages.csv" download>outages.csv</a>
+        <a href="ui/export/events.csv" download>events.csv</a>
+      </div>
+    </details>
+  </div>
+</header>
+
+<div id="banner" class="banner" hidden></div>
+
+<main>
+  <section class="kpis" id="kpis" aria-label="Fleet summary"></section>
+
+  <section class="grid-main">
+    <div class="card list-card">
+      <div class="card-head">
+        <h2>Terminals</h2>
+        <div class="filters" role="group" aria-label="Filter by status" id="filters"></div>
+      </div>
+      <input id="search" class="search" type="search" placeholder="Search name, site or ID" aria-label="Search terminals">
+      <ul id="terminals" class="terminals"></ul>
+      <p id="empty" class="muted empty" hidden>No terminals match.</p>
+    </div>
+
+    <div class="card detail-card" id="detail" aria-live="polite"></div>
+  </section>
+
+  <section class="grid-two">
+    <div class="card">
+      <div class="card-head"><h2>Map</h2><span class="muted small" id="map-note"></span></div>
+      <div id="map" class="map"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Connection history</h2><span class="muted small">Last 24 hours, by hour</span></div>
+      <div id="heatmap" class="heatmap"></div>
+      <div class="legend" id="heat-legend"></div>
+    </div>
+  </section>
+
+  <section class="grid-two">
+    <div class="card">
+      <div class="card-head"><h2>Outages</h2><span class="muted small">Last 24 hours</span></div>
+      <div id="outages"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Activity</h2><span class="muted small">Last 24 hours</span></div>
+      <ol id="events" class="events"></ol>
+    </div>
+  </section>
+
+  <footer class="foot muted small" id="foot"></footer>
+</main>
+
+<div id="tip" class="tip" role="tooltip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
