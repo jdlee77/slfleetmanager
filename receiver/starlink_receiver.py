@@ -18,6 +18,8 @@ With --dashboard-password-file, it also serves a web dashboard for people:
     GET  /ui/data.json         everything the dashboard shows
     GET  /ui/series.json       one terminal's readings, ?terminal=ID&hours=6
     GET  /ui/export/<name>.csv the four CSV files, for download
+    POST /ui/location          pin a terminal on the map: {"terminal_id", "lat", "lon"},
+                               or {"terminal_id", "clear": true} to remove the pin
 These take a browser sign-in (HTTP Basic, user "admin") with the dashboard
 password, or the agent Bearer token. Create the password file with:
     starlink_receiver.py hash-password > dashboard.pw   (reads the password from stdin)
@@ -82,7 +84,8 @@ CREATE TABLE IF NOT EXISTS terminals (
   terminal_id TEXT PRIMARY KEY, name TEXT, site TEXT, region TEXT, agent_id TEXT, lat REAL, lon REAL,
   hardware TEXT, software_version TEXT, update_state TEXT, alerts TEXT, uptime_s REAL,
   status TEXT, cause TEXT, latency_ms REAL, downlink_mbps REAL, uplink_mbps REAL, obstruction_pct REAL,
-  interval_s INTEGER, last_reading_ts TEXT, last_seen_ts TEXT, plan TEXT, data_allowance_gb REAL);
+  interval_s INTEGER, last_reading_ts TEXT, last_seen_ts TEXT, plan TEXT, data_allowance_gb REAL,
+  loc_source TEXT, loc_ts TEXT, pin_lat REAL, pin_lon REAL, pin_ts TEXT);
 CREATE TABLE IF NOT EXISTS outages (
   id INTEGER PRIMARY KEY, terminal_id TEXT NOT NULL, start TEXT NOT NULL, end TEXT, cause TEXT);
 CREATE TABLE IF NOT EXISTS events (
@@ -91,6 +94,18 @@ CREATE INDEX IF NOT EXISTS readings_ts ON readings(ts);
 CREATE INDEX IF NOT EXISTS outages_open ON outages(terminal_id, end);
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 """
+
+
+NEW_TERMINAL_COLUMNS = [("loc_source", "TEXT"), ("loc_ts", "TEXT"), ("pin_lat", "REAL"),
+                        ("pin_lon", "REAL"), ("pin_ts", "TEXT")]
+# Where a reported position came from (the reading's "loc_source"); a map pin is "map".
+LOCATION_SOURCES = {"dish": "Dish GPS", "gps": "GPS on the Pi", "router": "Router GPS",
+                    "fixed": "Fixed in settings", "map": "Pinned on the map"}
+
+
+def valid_position(lat, lon) -> bool:
+    return (isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and not isinstance(lat, bool)
+            and not isinstance(lon, bool) and -90 <= lat <= 90 and -180 <= lon <= 180 and not (lat == 0 and lon == 0))
 
 
 def now_utc() -> dt.datetime:
@@ -129,6 +144,10 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        have = {r["name"] for r in self.db.execute("PRAGMA table_info(terminals)")}
+        for col, kind in NEW_TERMINAL_COLUMNS:  # databases made by older versions
+            if col not in have:
+                self.db.execute(f"ALTER TABLE terminals ADD COLUMN {col} {kind}")
         self.lock = threading.Lock()
 
     # ------------------------------------------------------------ ingest
@@ -213,8 +232,9 @@ class Store:
         if r.get("reachable"):
             fields.update(last_seen_ts=ts, hardware=r.get("hardware_version"), software_version=r.get("software_version"),
                           update_state=upd, alerts="; ".join(sorted(new_alerts)), uptime_s=r.get("uptime_s"))
-        if r.get("lat") is not None:
-            fields.update(lat=r["lat"], lon=r["lon"])
+        if valid_position(r.get("lat"), r.get("lon")):
+            src = r.get("loc_source") if r.get("loc_source") in LOCATION_SOURCES else "dish"
+            fields.update(lat=r["lat"], lon=r["lon"], loc_source=src, loc_ts=ts)
         sets = ", ".join(f"{k}=?" for k in fields)
         self.db.execute(f"UPDATE terminals SET {sets} WHERE terminal_id=?", (*fields.values(), tid))
         return True
@@ -227,6 +247,21 @@ class Store:
             mins = (parse(ts) - parse(o["start"])).total_seconds() / 60
             self._event(ts, tid, "Back online", f"After {mins:.0f} min", "info")
         self.db.execute("UPDATE outages SET end=? WHERE terminal_id=? AND end IS NULL", (ts, tid))
+
+    # ------------------------------------------------------------ map pins
+    def set_pin(self, tid: str, lat: float | None, lon: float | None) -> bool:
+        """Pin a terminal on the map (or remove the pin with None). The pin wins over reported positions."""
+        with self.lock:
+            if not self.db.execute("SELECT 1 FROM terminals WHERE terminal_id=?", (tid,)).fetchone():
+                return False
+            ts = iso(now_utc())
+            self.db.execute("UPDATE terminals SET pin_lat=?, pin_lon=?, pin_ts=? WHERE terminal_id=?",
+                            (lat, lon, ts if lat is not None else None, tid))
+            if lat is None:
+                self._event(ts, tid, "Location pin removed", "Back to the reported position, if any", "info")
+            else:
+                self._event(ts, tid, "Location pinned", f"Set on the map at {lat:.5f}, {lon:.5f}", "info")
+        return True
 
     # ------------------------------------------------------------ housekeeping
     def mark_stale(self) -> None:
@@ -286,9 +321,12 @@ class Store:
         out = []
         for t in self.db.execute("SELECT * FROM terminals ORDER BY site, name"):
             off = t["status"] == "Offline"
+            pinned = t["pin_lat"] is not None
+            lat, lon = (t["pin_lat"], t["pin_lon"]) if pinned else (t["lat"], t["lon"])
+            src = "map" if pinned else (t["loc_source"] or ("dish" if t["lat"] is not None else ""))
             out.append({
                 "terminal_id": t["terminal_id"], "name": t["name"], "site": t["site"], "region": t["region"],
-                "lat": _r(t["lat"], 3), "lon": _r(t["lon"], 3), "hardware": t["hardware"], "plan": t["plan"] or "",
+                "lat": _r(lat, 4), "lon": _r(lon, 4), "hardware": t["hardware"], "plan": t["plan"] or "",
                 "status": t["status"], "latency_ms": "" if off else _r(t["latency_ms"], 0),
                 "downlink_mbps": "" if off else _r(t["downlink_mbps"], 1), "uplink_mbps": "" if off else _r(t["uplink_mbps"], 1),
                 "obstruction_pct": "" if off else _r(t["obstruction_pct"], 1),
@@ -299,6 +337,9 @@ class Store:
                 "alerts": "" if off else (t["alerts"] or ""), "last_seen": t["last_seen_ts"] or t["last_reading_ts"] or "",
                 "cause": (t["cause"] or "") if off else "", "agent_id": t["agent_id"] or "",
                 "last_reading": t["last_reading_ts"] or "", "interval_s": t["interval_s"] or 60,
+                "location_source": src, "location_time": (t["pin_ts"] if pinned else t["loc_ts"]) or "",
+                "reported_lat": _r(t["lat"], 4), "reported_lon": _r(t["lon"], 4),
+                "reported_source": (t["loc_source"] or "dish") if t["lat"] is not None else "",
             })
         return out
 
@@ -400,7 +441,7 @@ PBKDF2_ITERATIONS = 200_000
 WEB_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
              ".css": "text/css; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml"}
 SECURITY_HEADERS = {
-    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data: https://tile.openstreetmap.org; style-src 'self'; script-src 'self'; "
                                "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
 }
@@ -571,7 +612,52 @@ def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = N
             ext = os.path.splitext(name)[1]
             return self._send(200, raw, WEB_TYPES.get(ext, "application/octet-stream"), gz=gz)
 
+        def _read_json(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > MAX_BODY:
+                self._send(413, "body too large or empty\n")
+                return None
+            try:
+                return json.loads(self.rfile.read(length))
+            except ValueError as e:
+                self._send(400, f"bad json: {e}\n")
+                return None
+
+        def _same_origin(self) -> bool:
+            """Refuse cross-site form posts: JSON only, and the browser's Origin must be this server."""
+            if not self.headers.get("Content-Type", "").startswith("application/json"):
+                return False
+            origin = self.headers.get("Origin")
+            return origin is None or urlsplit(origin).netloc == self.headers.get("Host", "")
+
+        def _post_location(self):
+            if dashboard is None:
+                return self._send(404, "not found\n")
+            if not self._person_ok():
+                return
+            if not self._same_origin():
+                return self._send(403, "forbidden\n")
+            body = self._read_json()
+            if body is None:
+                return
+            tid = body.get("terminal_id") if isinstance(body, dict) else None
+            if not isinstance(tid, str) or not tid:
+                return self._send(400, "terminal_id is required\n")
+            if body.get("clear"):
+                lat = lon = None
+            else:
+                lat, lon = body.get("lat"), body.get("lon")
+                if not valid_position(lat, lon):
+                    return self._send(400, "lat must be -90 to 90 and lon -180 to 180\n")
+                lat, lon = round(float(lat), 6), round(float(lon), 6)
+            if not store.set_pin(tid, lat, lon):
+                return self._send(404, "no such terminal\n")
+            log.info("location for %s %s", tid, "cleared" if lat is None else f"pinned at {lat}, {lon}")
+            self._send(200, json.dumps({"ok": True}) + "\n", "application/json")
+
         def do_POST(self):
+            if self.path == "/ui/location":
+                return self._post_location()
             if self.path != "/v1/readings":
                 return self._send(404, "not found\n")
             if not self._authed():

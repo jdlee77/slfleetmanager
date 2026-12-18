@@ -25,6 +25,16 @@ max_queued = 20000
 # read-only (overlay mode), so the queue stays in memory.
 spool_path = "/var/lib/starlink-agent/outbox.jsonl"
 
+# Location, used when the dish doesn't share its own GPS position.
+# A GPS receiver on this Pi, through gpsd (sudo apt install gpsd; most USB GPS
+# receivers are found automatically). Used first.
+# gpsd = "127.0.0.1:2947"
+# A fixed position for a site that doesn't move. Used when there's no GPS fix.
+# Put lat/lon inside a [[dish]] block instead to give one dish its own.
+# lat = 39.7392
+# lon = -104.9903
+# You can also pin any terminal on the dashboard's map; a pin wins over all of these.
+
 # One [[dish]] block per terminal this Pi can reach. Every dish answers on
 # 192.168.100.1:9200, so normally one Pi watches one dish.
 [[dish]]

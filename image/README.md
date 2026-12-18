@@ -49,6 +49,8 @@ Take the card out and put it back in. A drive called **bootfs** appears. Open
 | `RECEIVER_URL`, `TOKEN` | Field Pi only: from the central receiver's setup |
 | `WIFI_SSID`, `WIFI_PASSWORD` | Only if you didn't set Wi-Fi in Imager and the Pi isn't on Ethernet |
 | `READONLY` | `yes` for a Pi left unattended at a site |
+| `LAT`, `LON` | Optional: the site's position for the map, if the dish doesn't share its own (e.g. `39.7392` and `-104.9903`) |
+| `GPS` | `yes` if a USB GPS receiver is plugged into the Pi (needs internet on first boot) |
 
 Save the file and eject the card. Passwords and keys are wiped from the card
 once the Pi has stored them.

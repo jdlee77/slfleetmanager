@@ -322,9 +322,9 @@ def readings_for_device(device: dict, ts: str, interval_s: int) -> list[dict]:
              "incontrol_path": path}
         lat, lon = _num(pick(obj, "lat")), _num(pick(obj, "lon"))
         if lat is not None and lon is not None and not (lat == 0 and lon == 0):
-            r.update(lat=lat, lon=lon)
+            r.update(lat=lat, lon=lon, loc_source="dish")
         elif loc:
-            r.update(lat=loc[0], lon=loc[1])
+            r.update(lat=loc[0], lon=loc[1], loc_source="router")
         out.append(r)
 
     if not objs:
@@ -336,7 +336,7 @@ def readings_for_device(device: dict, ts: str, interval_s: int) -> list[dict]:
                  "state": "CONNECTED" if up else _state(itf.get("status")) or "NO_LINK",
                  "alerts": [], "link_only": True}
             if loc:
-                r.update(lat=loc[0], lon=loc[1])
+                r.update(lat=loc[0], lon=loc[1], loc_source="router")
             out.append(r)
     return out
 

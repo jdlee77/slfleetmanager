@@ -122,7 +122,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(t["latency_ms"], "32")
         self.assertEqual(t["downlink_mbps"], "150.0")
         self.assertEqual(t["update_state"], "Up to date")
-        self.assertEqual((t["lat"], t["lon"]), ("39.739", "-104.99"))
+        self.assertEqual((t["lat"], t["lon"]), ("39.7392", "-104.9903"))
 
         # Dish stops answering for 5 minutes
         self.dish.reachable = False
@@ -304,6 +304,60 @@ class DashboardTest(unittest.TestCase):
             self.assertIn("default-src 'self'", headers["Content-Security-Policy"])
         for bad in ("/../starlink_receiver.py", "/%2e%2e/starlink_receiver.py", "/web/app.js", "/nope.html"):
             self.assertEqual(self.fetch(bad, auth)[0], 404, bad)
+
+    def post(self, path, body, auth=None, headers=None):
+        h = {"Content-Type": "application/json", **({"Authorization": auth} if auth else {}), **(headers or {})}
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(), method="POST", headers=h)
+        try:
+            with urllib.request.urlopen(req) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def terminal(self):
+        return json.loads(self.fetch("/ui/data.json", self.basic("right-password"))[2])["terminals"][0]
+
+    def test_location_pin(self):
+        auth = self.basic("right-password")
+        t = self.terminal()
+        self.assertIsNone(t["lat"])
+        self.assertIsNone(t["location_source"])
+        # sign-in, same-origin and valid positions required
+        self.assertEqual(self.post("/ui/location", {"terminal_id": "ut-1", "lat": 30.27, "lon": -97.74})[0], 401)
+        self.assertEqual(self.post("/ui/location", {"terminal_id": "ut-1", "lat": 30.27, "lon": -97.74}, auth,
+                                   {"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(self.post("/ui/location", {"terminal_id": "ut-1", "lat": 30.27, "lon": -97.74}, auth,
+                                   {"Content-Type": "text/plain"})[0], 403)
+        for bad in ({"lat": 91, "lon": 0}, {"lat": "30", "lon": "-97"}, {"lat": True, "lon": 1}, {"lat": 0, "lon": 0}):
+            self.assertEqual(self.post("/ui/location", {"terminal_id": "ut-1", **bad}, auth)[0], 400, bad)
+        self.assertEqual(self.post("/ui/location", {"terminal_id": "nope", "lat": 30.27, "lon": -97.74}, auth)[0], 404)
+        same = {"Origin": self.base}
+        self.assertEqual(self.post("/ui/location", {"terminal_id": "ut-1", "lat": 30.2672, "lon": -97.7431}, auth, same)[0], 200)
+        t = self.terminal()
+        self.assertEqual((t["lat"], t["lon"], t["location_source"]), (30.2672, -97.7431, "map"))
+        # a reported position doesn't move a pinned terminal, but is kept for when the pin goes
+        now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        r = {"ts": (now + dt.timedelta(seconds=30)).isoformat(), "terminal_id": "ut-1", "dish_name": "Gen2", "reachable": True, "state": "CONNECTED",
+             "latency_ms": 30, "lat": 31.5, "lon": -98.5, "loc_source": "gps"}
+        self.store.ingest({"agent_id": "pi", "site": "Home", "interval_s": 60}, [r])
+        t = self.terminal()
+        self.assertEqual((t["lat"], t["reported_lat"], t["reported_source"]), (30.2672, 31.5, "gps"))
+        self.assertEqual(self.post("/ui/location", {"terminal_id": "ut-1", "clear": True}, auth)[0], 200)
+        t = self.terminal()
+        self.assertEqual((t["lat"], t["lon"], t["location_source"]), (31.5, -98.5, "gps"))
+        kinds = [e["kind"] for e in json.loads(self.fetch("/ui/data.json", auth)[2])["events"]]
+        self.assertIn("Location pinned", kinds)
+        self.assertIn("Location pin removed", kinds)
+
+    def test_old_database_gets_new_columns(self):
+        import sqlite3
+        path = os.path.join(self.tmp.name, "old.db")
+        db = sqlite3.connect(path)
+        db.executescript(self.rcv.SCHEMA.replace(",\n  loc_source TEXT, loc_ts TEXT, pin_lat REAL, pin_lon REAL, pin_ts TEXT", ""))
+        db.close()
+        store = self.rcv.Store(path)
+        cols = {r["name"] for r in store.db.execute("PRAGMA table_info(terminals)")}
+        self.assertTrue({"loc_source", "pin_lat", "pin_lon"} <= cols)
 
     def test_password_hash(self):
         h = self.rcv.hash_password("abc12345")

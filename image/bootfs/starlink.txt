@@ -20,6 +20,17 @@ DISH_NAME=Starlink
 # Seconds between readings (10 to 3600)
 INTERVAL=60
 
+# Where this site is, for the dashboard's map, if the dish doesn't share its
+# own GPS position. Decimal degrees, e.g. LAT=39.7392 and LON=-104.9903 (in
+# Google Maps, right-click the spot and click the numbers to copy them).
+# Leave blank to skip; you can also click the map in the dashboard later.
+LAT=
+LON=
+
+# yes = a USB GPS receiver is plugged into this Pi (vehicles, moving sites).
+# Needs internet on first boot to install the GPS service.
+GPS=no
+
 # Web dashboard password, at least 8 characters (ROLE=all only).
 # Leave it blank and one is made for you: log in over SSH and run
 #   sudo starlink-status

@@ -71,7 +71,7 @@ journalctl -u starlink-incontrol -f
 | Name | Router name + WAN name, e.g. "Truck 7 BR1 Starlink" |
 | Site / region | Router group / organization (see config) |
 | State, latency, drop rate, throughput, obstruction, uptime, software, alerts | The router's Starlink status object, matched by field name |
-| Location | The dish's GPS if reported, else the router's location in InControl |
+| Location | The dish's GPS if reported, else the router's GPS or location in InControl. A pin set on the dashboard's map wins over both. |
 | Online / offline | A router InControl lists as offline sends nothing, so after 3 missed polls the receiver marks its dishes offline with "Agent not reporting". |
 
 Obstruction given as a percent (e.g. `2.5`) is converted to a fraction. Throughput given as

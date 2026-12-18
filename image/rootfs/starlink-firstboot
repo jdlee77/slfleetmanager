@@ -26,7 +26,7 @@ if command -v cloud-init >/dev/null; then timeout 900 cloud-init status --wait >
 
 # ---- read starlink.txt (only known names; values are taken literally, never run)
 declare -A V=()
-KEYS=" ROLE SITE REGION DISH_NAME INTERVAL DASHBOARD_PASSWORD RECEIVER_URL TOKEN WIFI_SSID WIFI_PASSWORD WIFI_COUNTRY TAILSCALE_AUTHKEY READONLY "
+KEYS=" ROLE SITE REGION DISH_NAME INTERVAL DASHBOARD_PASSWORD RECEIVER_URL TOKEN WIFI_SSID WIFI_PASSWORD WIFI_COUNTRY TAILSCALE_AUTHKEY READONLY LAT LON GPS "
 if [[ -f "$CFG" ]]; then
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line%$'\r'}"
@@ -90,6 +90,8 @@ answers="$STATE/unattended.env"
     printf 'TS_AUTHKEY=%q\n' "${V[TAILSCALE_AUTHKEY]:-}"
     printf 'READONLY=%q\n' "$readonly_ans"
     printf 'WIFI_SSID=%q\n' "${V[WIFI_SSID]:-}"
+    if [[ -n "${V[LAT]:-}" && -n "${V[LON]:-}" ]]; then printf 'LOCATION=%q\n' "${V[LAT]}, ${V[LON]}"; fi
+    printf 'GPS=%q\n' "${V[GPS]:-no}"
   } >"$answers" )
 
 log "running the setup wizard (role $role)"

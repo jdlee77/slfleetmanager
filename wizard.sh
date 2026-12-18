@@ -28,6 +28,7 @@ TITLE="Starlink fleet setup"
 # ---------------------------------------------------------------- answers (defaults)
 MODE="" SITE="" REGION="" DISH_NAME="" INTERVAL="60" RECEIVER_URL="" TOKEN=""
 LISTEN="local" FIREWALL="no" USE_TAILSCALE="no" TS_AUTHKEY="" READONLY="no" WIFI_SSID=""
+LOCATION="" GPS="no"   # fixed "lat, lon" for the map, and whether a USB GPS is plugged in
 DASHBOARD="yes" DASH_PW=""   # the password itself is never saved, only its hash
 
 # ---------------------------------------------------------------- output + UI
@@ -151,7 +152,7 @@ save_answers() {
   install -d -m 700 "$(dirname "$ANSWERS")"
   (
     umask 077   # in a subshell, so files installed later keep normal permissions
-    for v in MODE SITE REGION DISH_NAME INTERVAL RECEIVER_URL TOKEN LISTEN FIREWALL USE_TAILSCALE READONLY WIFI_SSID DASHBOARD; do
+    for v in MODE SITE REGION DISH_NAME INTERVAL RECEIVER_URL TOKEN LISTEN FIREWALL USE_TAILSCALE READONLY WIFI_SSID DASHBOARD LOCATION GPS; do
       printf '%s=%q\n' "$v" "${!v}"
     done >"$ANSWERS"
   )
@@ -184,6 +185,38 @@ q_site() {
     [[ "$INTERVAL" =~ ^[0-9]+$ ]] && (( INTERVAL >= 10 && INTERVAL <= 3600 )) && break
     ui_msg "Reading interval" "Enter a whole number between 10 and 3600."
   done
+}
+
+parse_location() {  # "39.7392, -104.9903" (or with spaces, or N/S/E/W) -> prints "lat lon"; fails if not valid
+  python3 - "$1" <<'EOF2'
+import re, sys
+m = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*°?\s*([NSns])?\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*°?\s*([EWew])?\s*", sys.argv[1])
+if not m:
+    sys.exit(1)
+lat = float(m[1]) * (-1 if (m[2] or "").upper() == "S" else 1)
+lon = float(m[3]) * (-1 if (m[4] or "").upper() == "W" else 1)
+if not (-90 <= lat <= 90 and -180 <= lon <= 180) or (lat == 0 and lon == 0):
+    sys.exit(1)
+print(f"{lat:.6f} {lon:.6f}")
+EOF2
+}
+
+gps_plugged_in() { compgen -G "/dev/serial/by-id/*[Gg][Pp][Ss]*" >/dev/null || compgen -G "/dev/serial/by-id/*u-blox*" >/dev/null; }
+
+q_location() {
+  while :; do
+    LOCATION="$(ui_input "Site location (optional)" "Where is this site? Used to place it on the dashboard's map when the dish doesn't share its own GPS position.\n\nEnter latitude, longitude, for example: 39.7392, -104.9903\n(In Google Maps, right-click the spot and click the numbers to copy them.)\n\nLeave blank to skip. You can also click the map in the dashboard later." "${LOCATION:-}")" || abort
+    [[ -z "${LOCATION// }" ]] && { LOCATION=""; break; }
+    parse_location "$LOCATION" >/dev/null && break
+    ui_msg "Site location" "That isn't a latitude and longitude. Example: 39.7392, -104.9903"
+  done
+  local def="${GPS:-no}"
+  gps_plugged_in && def=yes
+  if ui_yesno "USB GPS receiver" "Is a USB GPS receiver plugged into this Pi?\n\nUseful for vehicles and trailers, or when the dish doesn't share its position. It's used before the fixed location above.$(gps_plugged_in && printf '\n\nOne looks to be plugged in now.')" "$def"; then
+    GPS=yes
+  else
+    GPS=no
+  fi
 }
 
 q_dish_network() {
@@ -329,6 +362,7 @@ q_confirm() {
   fi
   if [[ "$MODE" != receiver ]]; then
     s+="  Site:      $SITE${REGION:+ ($REGION)}\n  Dish:      $DISH_NAME, read every ${INTERVAL}s\n"
+    s+="  Location:  ${LOCATION:-from the dish}$( [[ "$GPS" == yes ]] && echo ", USB GPS first")\n"
     s+="  Read-only: $READONLY\n"
   fi
   s+="  Tailscale: $USE_TAILSCALE\n\nInstall now?"
@@ -378,8 +412,25 @@ set_dashboard_password() {
   rm -f /etc/starlink-setup/dashboard-password   # a password made at first boot is no longer the current one
 }
 
+install_gps() {  # gpsd finds most USB GPS receivers by itself
+  if ! command -v gpsd >/dev/null; then
+    if have_internet; then
+      run apt-get install -y -qq gpsd
+    else
+      log "no internet: can't install gpsd, so the USB GPS won't be used until it's installed"
+      return 0
+    fi
+  fi
+  if [[ "$DRY_RUN" != 1 && -f /etc/default/gpsd ]]; then
+    sed -i 's/^USBAUTO=.*/USBAUTO="true"/; s/^GPSD_OPTIONS=.*/GPSD_OPTIONS="-n"/' /etc/default/gpsd
+  fi
+  run systemctl enable --now gpsd.socket
+  run systemctl restart gpsd
+}
+
 install_agent() {
   run "$HERE/agent/install.sh"
+  [[ "$GPS" == yes ]] && install_gps
   write_agent_config
   run systemctl enable starlink-agent
   run systemctl restart starlink-agent
@@ -390,9 +441,11 @@ write_agent_config() {
   [[ "$MODE" == all ]] && url="http://127.0.0.1:8080/v1/readings"
   RECEIVER_URL="$url"
   local tmp; tmp="$(mktemp)"
-  python3 - "$tmp" "$url" "$TOKEN" "$SITE" "$REGION" "$DISH_NAME" "$INTERVAL" "$READONLY" "$DISH_TARGET" <<'EOF'
+  local pos=""
+  [[ -n "$LOCATION" ]] && pos="$(parse_location "$LOCATION")"
+  python3 - "$tmp" "$url" "$TOKEN" "$SITE" "$REGION" "$DISH_NAME" "$INTERVAL" "$READONLY" "$DISH_TARGET" "$pos" "$GPS" <<'EOF'
 import json, sys
-out, url, token, site, region, dish, interval, readonly, target = sys.argv[1:]
+out, url, token, site, region, dish, interval, readonly, target, pos, gps = sys.argv[1:]
 q = json.dumps  # a JSON string is a valid TOML basic string
 lines = [
     "# Written by the Starlink setup wizard. Rerun the wizard to change these.",
@@ -405,6 +458,11 @@ lines = [
 ]
 if readonly != "yes":
     lines.append('spool_path = "/var/lib/starlink-agent/outbox.jsonl"')
+if gps == "yes":
+    lines.append('gpsd = "127.0.0.1:2947"')
+if pos:
+    lat, lon = pos.split()
+    lines += [f"lat = {float(lat)}", f"lon = {float(lon)}"]
 lines += ["", "[[dish]]", f"name = {q(dish)}", f"target = {q(target)}", ""]
 open(out, "w").write("\n".join(lines))
 EOF
@@ -525,7 +583,11 @@ unattended_answers() {  # read answers from a file (written by the SD card image
   MODE="${MODE:-all}" DISH_NAME="${DISH_NAME:-Starlink}" INTERVAL="${INTERVAL:-60}" DASHBOARD="${DASHBOARD:-yes}"
   case "$MODE" in all|agent) ;; *) abort "MODE must be all or agent for an unattended install, not '$MODE'." ;; esac
   [[ -n "$SITE" ]] || abort "SITE is empty."
-  [[ "$INTERVAL" =~ ^[0-9]+$ ]] && (( INTERVAL >= 10 && INTERVAL <= 3600 )) || abort "INTERVAL must be 10 to 3600 seconds."
+  if ! [[ "$INTERVAL" =~ ^[0-9]+$ ]] || (( INTERVAL < 10 || INTERVAL > 3600 )); then abort "INTERVAL must be 10 to 3600 seconds."; fi
+  if [[ -n "${LOCATION// }" ]] && ! parse_location "$LOCATION" >/dev/null; then
+    log "ignoring LAT/LON: '$LOCATION' isn't a valid position"; LOCATION=""
+  fi
+  GPS="${GPS,,}"; [[ "$GPS" == yes ]] || GPS=no
   if [[ "$MODE" == agent ]]; then
     [[ -n "$RECEIVER_URL" && -n "$TOKEN" ]] || abort "A field Pi (ROLE=agent) needs RECEIVER_URL and TOKEN."
     DASHBOARD=no
@@ -565,7 +627,7 @@ main() {
     fi
 
     q_mode
-    if [[ "$MODE" != receiver ]]; then q_site; q_dish_network; fi
+    if [[ "$MODE" != receiver ]]; then q_site; q_location; q_dish_network; fi
     if [[ "$MODE" == receiver ]]; then q_listen; fi
     q_dashboard
     q_tailscale

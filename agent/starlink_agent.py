@@ -113,7 +113,8 @@ class DishReader:
             try:
                 loc = self.sg.location_data(context=self.ctx)
                 if loc.get("latitude") is not None:
-                    self.location = {"lat": loc["latitude"], "lon": loc["longitude"], "alt": loc.get("altitude")}
+                    self.location = {"lat": loc["latitude"], "lon": loc["longitude"], "alt": loc.get("altitude"),
+                                     "loc_source": "dish"}
                 else:
                     log.info("[%s] location not shared: turn on local location access in the Starlink app", self.name)
             except self.sg.GrpcError as e:
@@ -144,7 +145,83 @@ class SimulatedDish:
                 "state": "CONNECTED", "uptime_s": self.uptime, "latency_ms": random.uniform(24, 45) * (2.5 if obstructed else 1),
                 "drop_rate": random.uniform(0, 0.02), "downlink_bps": random.uniform(5e6, 2.5e8), "uplink_bps": random.uniform(1e6, 3e7),
                 "fraction_obstructed": 0.04 if obstructed else random.uniform(0, 0.01), "currently_obstructed": obstructed,
-                "software_update_state": "IDLE", "alerts": [], "lat": 39.74, "lon": -104.99}
+                "software_update_state": "IDLE", "alerts": [], "lat": 39.74, "lon": -104.99, "loc_source": "dish"}
+
+
+# ---------------------------------------------------------------- other location sources
+
+class Gpsd:
+    """Position from gpsd, e.g. a USB GPS receiver plugged into the Pi."""
+
+    FIX_MAX_AGE_S = 600  # keep using the last fix this long if gpsd loses it
+
+    def __init__(self, address: str):
+        host, _, port = address.rpartition(":")
+        self.host, self.port = host or "127.0.0.1", int(port or 2947)
+        self.fix: dict | None = None
+        self.fix_at = 0.0
+        self.warned = False
+
+    def _query(self, timeout: float = 3.0) -> dict | None:
+        deadline = time.monotonic() + timeout
+        with socket.create_connection((self.host, self.port), timeout=timeout) as s:
+            s.sendall(b'?WATCH={"enable":true,"json":true}\n')
+            buf = b""
+            while time.monotonic() < deadline:
+                s.settimeout(max(0.1, deadline - time.monotonic()))
+                try:
+                    chunk = s.recv(4096)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    if msg.get("class") == "TPV" and (msg.get("mode") or 0) >= 2 \
+                            and msg.get("lat") is not None and msg.get("lon") is not None:
+                        return {"lat": msg["lat"], "lon": msg["lon"], "alt": msg.get("altMSL", msg.get("alt")),
+                                "loc_source": "gps"}
+        return None
+
+    def position(self) -> dict | None:
+        try:
+            fix = self._query()
+        except OSError as e:
+            fix = None
+            if not self.warned:
+                log.warning("GPS: can't reach gpsd at %s:%s (%s)", self.host, self.port, e)
+                self.warned = True
+        if fix:
+            if self.fix is None:
+                log.info("GPS: fix at %.5f, %.5f", fix["lat"], fix["lon"])
+            self.fix, self.fix_at, self.warned = fix, time.monotonic(), False
+        elif self.fix and time.monotonic() - self.fix_at > self.FIX_MAX_AGE_S:
+            log.info("GPS: no fix for %d minutes", self.FIX_MAX_AGE_S // 60)
+            self.fix = None
+        return self.fix
+
+
+def fixed_position(entry: dict) -> dict | None:
+    """lat/lon typed into the config, for a site that doesn't move."""
+    lat, lon = entry.get("lat"), entry.get("lon")
+    if isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and -90 <= lat <= 90 and -180 <= lon <= 180:
+        return {"lat": float(lat), "lon": float(lon), "loc_source": "fixed"}
+    return None
+
+
+def add_location(reading: dict, gps_fix: dict | None, fixed: dict | None) -> dict:
+    """Fill a reading's position when the dish didn't share one: Pi GPS first, then the fixed one."""
+    if reading.get("lat") is None:
+        for p in (gps_fix, fixed):
+            if p:
+                reading.update(p)
+                break
+    return reading
 
 
 # ---------------------------------------------------------------- queue + sender
@@ -244,12 +321,15 @@ def main() -> None:
     interval = max(10, int(cfg.get("interval_s", 60)))
     Reader = SimulatedDish if (a.simulate or cfg.get("simulate")) else DishReader
     dishes = [Reader(d["name"], d.get("target", "192.168.100.1:9200")) for d in cfg["dish"]]
+    fixed = {d.name: fixed_position(entry) or fixed_position(cfg) for d, entry in zip(dishes, cfg["dish"])}
+    gps = Gpsd(cfg["gpsd"]) if cfg.get("gpsd") else None
     agent_meta = {"agent_id": cfg.get("agent_id") or socket.gethostname(), "site": cfg["site"],
                   "region": cfg.get("region", ""), "version": AGENT_VERSION, "interval_s": interval}
 
     if a.once:
+        fix = gps.position() if gps else None
         for d in dishes:
-            print(json.dumps({**agent_meta, **d.read()}, indent=2, default=str))
+            print(json.dumps({**agent_meta, **add_location(d.read(), fix, fixed[d.name])}, indent=2, default=str))
         return
 
     spool = cfg.get("spool_path")  # e.g. /var/lib/starlink-agent/outbox.jsonl
@@ -265,9 +345,10 @@ def main() -> None:
     while not stop["now"]:
         started = time.monotonic()
         readings = []
+        fix = gps.position() if gps else None
         for d in dishes:
             try:
-                readings.append({**d.read(), "interval_s": interval})
+                readings.append({**add_location(d.read(), fix, fixed[d.name]), "interval_s": interval})
             except Exception:  # never let one bad reading kill the agent
                 log.exception("[%s] unexpected error reading dish", d.name)
         outbox.add(readings)

@@ -86,6 +86,28 @@ sudo systemctl restart starlink-receiver
 The receiver must listen beyond itself (`--host 0.0.0.0`) for other devices to
 reach it; the wizard sets this when you turn the dashboard on.
 
+## Locations on the map
+
+The map places each dish from the first of these that has a position:
+
+1. **A pin set on the dashboard.** Select a terminal, choose **Set on map** (or
+   **Move pin**), then click the map or paste coordinates, and Save. A pin wins over
+   everything below until you remove it. Zoom in with + or the mouse wheel, and drag
+   to move.
+2. **The dish's own GPS**, when the Starlink app's local location access is on
+   (not offered on every plan).
+3. **A GPS on the Pi**: a USB GPS receiver read through `gpsd`. Answer yes to the
+   wizard's GPS question (or `GPS=yes` in `starlink.txt`), or set
+   `gpsd = "127.0.0.1:2947"` in the agent config after `sudo apt install gpsd`.
+   Good for vehicles and trailers.
+4. **The router's GPS**, for Peplink routers through the InControl connector.
+5. **A fixed position** from the wizard's location question (`LAT`/`LON` in
+   `starlink.txt`, or `lat`/`lon` in the agent config).
+
+The detail panel says which one is in use. The Streets button shows an
+OpenStreetMap street map under the pins, which needs internet in the browser
+and loads map pictures from openstreetmap.org. Turn it off for the plain outline.
+
 ## Manual setup: everything on one Pi 5
 
 For a single site, or to try it out, the receiver can run on the same Pi as the agent.

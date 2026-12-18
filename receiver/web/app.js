@@ -5,7 +5,13 @@
   var REFRESH_MS = 30000;
   var state = {
     data: null, selected: null, filter: "All", query: "", hours: 6,
-    series: null, seriesFor: null, lastOk: null, failing: false, world: null
+    series: null, seriesFor: null, lastOk: null, failing: false, world: null,
+    view: null, dragged: false, streets: readPref("streets") !== "off", tileBox: null, land: null, picking: null, draft: null, draftText: "", locMsg: "", saving: false
+  };
+  function readPref(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+  var LOC_SOURCES = {
+    dish: "From the dish’s GPS", gps: "From a GPS on the Pi", router: "From the router’s GPS",
+    fixed: "Fixed in the agent’s settings", map: "Pinned on the map"
   };
   var STATUS = {
     Online: { cls: "good", label: "Online" },
@@ -234,6 +240,8 @@
   function renderDetail() {
     var x = byId(state.selected);
     var el = $("detail");
+    var inp = document.activeElement && document.activeElement.id === "loc-input" ? document.activeElement : null;
+    var caret = inp ? [inp.selectionStart, inp.selectionEnd] : null;
     if (!x) {
       el.innerHTML = '<p class="muted empty">Select a terminal to see its details.</p>';
       return;
@@ -277,9 +285,83 @@
       '<div class="legend">' + legendStatus() + "</div></div>" +
       '<dl class="info-list"><dt>Hardware</dt><dd>' + esc(x.hardware || "–") + "</dd><dt>Alerts</dt><dd class=\"alerts\">" + alerts +
       "</dd><dt>Last reading</dt><dd>" + esc(x.last_reading ? dateTime(t(x.last_reading)) + " (" + ago(x.last_reading) + ")" : "–") +
-      "</dd><dt>Location</dt><dd>" + (isNum(x.lat) ? plain(x.lat, 3) + ", " + plain(x.lon, 3) : "Not shared (turn on location access in the Starlink app)") +
+      "</dd><dt>Location</dt><dd>" + locationHtml(x) +
       "</dd><dt>Agent</dt><dd>" + esc(x.agent_id || "–") + ", every " + esc(x.interval_s) + " s</dd></dl>";
+    if (caret && $("loc-input")) { $("loc-input").focus(); $("loc-input").setSelectionRange(caret[0], caret[1]); }
     renderCharts();
+  }
+  function locationHtml(x) {
+    if (state.picking === x.terminal_id) {
+      return '<div class="loc-form"><label for="loc-input" class="small muted">Latitude, longitude</label>' +
+        '<div class="loc-row"><input id="loc-input" class="search" inputmode="decimal" autocomplete="off" placeholder="39.7392, -104.9903" value="' +
+        esc(state.draftText) + '"><button type="button" class="btn primary" data-act="save-loc"' + (state.saving ? " disabled" : "") + ">Save</button>" +
+        '<button type="button" class="btn" data-act="cancel-pick">Cancel</button></div>' +
+        '<p class="small muted">Click the map, or paste coordinates (in Google Maps, right-click the spot and click the numbers to copy them).</p>' +
+        (state.locMsg ? '<p class="small loc-msg" role="alert">' + esc(state.locMsg) + "</p>" : "") + "</div>";
+    }
+    var h = "";
+    if (isNum(x.lat)) {
+      h = '<span class="num">' + plain(x.lat, 4) + ", " + plain(x.lon, 4) + "</span>" +
+        '<div class="small muted">' + esc(LOC_SOURCES[x.location_source] || "Reported by the agent") +
+        (x.location_time ? ", " + esc(ago(x.location_time)) : "") + "</div>";
+      if (x.location_source === "map" && isNum(x.reported_lat)) {
+        h += '<div class="small muted">' + esc(LOC_SOURCES[x.reported_source] || "Reported") + ": " +
+          plain(x.reported_lat, 4) + ", " + plain(x.reported_lon, 4) + ". Remove the pin to use it.</div>";
+      }
+    } else {
+      h = '<span class="muted">Unknown.</span> <span class="small muted">Set it on the map, add a GPS to the Pi, or turn on location access in the Starlink app.</span>';
+    }
+    return h + '<div class="loc-actions"><button type="button" class="btn small-btn" data-act="pick">' +
+      (x.location_source === "map" ? "Move pin" : "Set on map") + "</button>" +
+      (x.location_source === "map" ? '<button type="button" class="btn small-btn" data-act="unpin">Remove pin</button>' : "") + "</div>";
+  }
+  function parseCoords(text) {
+    // "39.7392, -104.9903", "39.7392 -104.9903" or "39.7392° N, 104.9903° W"
+    var m = String(text).trim().match(/^(-?\d+(?:\.\d+)?)\s*°?\s*([NS])?\s*[,;\s]\s*(-?\d+(?:\.\d+)?)\s*°?\s*([EW])?$/i);
+    if (!m) return null;
+    var lat = parseFloat(m[1]) * (/s/i.test(m[2] || "") ? -1 : 1), lon = parseFloat(m[3]) * (/w/i.test(m[4] || "") ? -1 : 1);
+    if (!(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180) || (lat === 0 && lon === 0)) return null;
+    return { lat: lat, lon: lon };
+  }
+  function startPick() {
+    var x = byId(state.selected);
+    if (!x) return;
+    state.picking = x.terminal_id;
+    state.draft = isNum(x.lat) ? { lat: x.lat, lon: x.lon } : null;
+    state.draftText = state.draft ? x.lat + ", " + x.lon : "";
+    state.locMsg = "";
+    if (isNum(x.lat)) centerMap(x.lat, x.lon, 4);
+    renderDetail();
+    renderMap();
+    $("map").scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+  function stopPick() {
+    state.picking = null; state.draft = null; state.draftText = ""; state.locMsg = ""; state.saving = false;
+    if (state.data) { renderDetail(); renderMap(); }
+  }
+  function postLocation(body) {
+    state.saving = true;
+    return fetch("ui/location", {
+      method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+    }).then(function (r) {
+      if (!r.ok) return r.text().then(function (t) { throw new Error(t.trim() || "The receiver answered " + r.status); });
+      return load();
+    });
+  }
+  function saveLocation() {
+    var p = parseCoords(state.draftText);
+    if (!p) { state.locMsg = "Enter a latitude (−90 to 90) and longitude (−180 to 180), like 39.7392, -104.9903."; renderDetail(); return; }
+    var id = state.picking;
+    postLocation({ terminal_id: id, lat: p.lat, lon: p.lon })
+      .then(function () { state.view = null; stopPick(); })
+      .catch(function (e) { state.saving = false; state.locMsg = "Not saved: " + (e.message || e); renderDetail(); });
+  }
+  function removePin() {
+    var x = byId(state.selected);
+    if (!x || !window.confirm("Remove the map pin for " + x.name + "? It goes back to the position its agent reports, if any.")) return;
+    postLocation({ terminal_id: x.terminal_id, clear: true })
+      .then(function () { state.saving = false; })
+      .catch(function (e) { state.saving = false; window.alert("Not removed: " + (e.message || e)); });
   }
   function legendStatus() {
     return ["Online", "Degraded", "Offline"].map(function (s) {
@@ -438,9 +520,87 @@
   }
 
   // ------------------------------------------------------------ map
+  // Web Mercator, like street maps, so OpenStreetMap tiles line up: x = longitude,
+  // y = -mercator(latitude), both in degree-like units. A view is the visible box;
+  // state.view null means "fit the terminals".
+  var RAD = Math.PI / 180;
+  function mercY(lat) { lat = Math.max(-85, Math.min(85, lat)); return Math.log(Math.tan(Math.PI / 4 + lat * RAD / 2)) / RAD; }
+  function invLat(y) { return (2 * Math.atan(Math.exp(-y * RAD)) - Math.PI / 2) / RAD; }
+  function autoView(ts, W, H) {
+    var lat0, lat1, lon0, lon1;
+    if (ts.length) {
+      lat0 = Math.min.apply(null, ts.map(function (x) { return x.lat; }));
+      lat1 = Math.max.apply(null, ts.map(function (x) { return x.lat; }));
+      lon0 = Math.min.apply(null, ts.map(function (x) { return x.lon; }));
+      lon1 = Math.max.apply(null, ts.map(function (x) { return x.lon; }));
+    } else { lat0 = -55; lat1 = 75; lon0 = -170; lon1 = 180; }
+    var y0 = -mercY(lat1), y1 = -mercY(lat0);
+    var minSpan = 10, spanX = Math.max(lon1 - lon0, minSpan) * 1.8, spanY = Math.max(y1 - y0, minSpan * 0.6) * 1.8;
+    if (spanX / spanY < W / H) spanX = spanY * W / H;
+    return { cx: (lon0 + lon1) / 2, cy: (y0 + y1) / 2, spanX: Math.min(spanX, 400) };
+  }
+  function mapView(ts, W, H) {
+    var v = state.view || autoView(ts, W, H);
+    var spanY = v.spanX * H / W;
+    return { cx: v.cx, cy: v.cy, spanX: v.spanX, spanY: spanY, x0: v.cx - v.spanX / 2, y0: v.cy - spanY / 2 };
+  }
+  function zoomMap(factor, px, py) {  // px, py: the point to keep still, 0..1 across the map
+    var el = $("map"), W = el.clientWidth || 600, H = el.clientHeight || 375;
+    var v = mapView(located(), W, H);
+    px = px == null ? 0.5 : px; py = py == null ? 0.5 : py;
+    var fx = v.x0 + px * v.spanX, fy = v.y0 + py * v.spanY;
+    var spanX = Math.min(400, Math.max(0.002, v.spanX * factor)), spanY = spanX * H / W;
+    state.view = { spanX: spanX, cx: fx - (px - 0.5) * spanX, cy: fy - (py - 0.5) * spanY };
+    renderMap();
+  }
+  function centerMap(lat, lon, spanDeg) { state.view = { cx: lon, cy: -mercY(lat), spanX: spanDeg }; }
+  function located() { return state.data.terminals.filter(function (x) { return isNum(x.lat) && isNum(x.lon); }); }
+  function gridStep(spanDeg, W) {
+    var steps = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30], most = Math.max(3, Math.min(8, Math.floor(W / 85)));
+    for (var i = 0; i < steps.length; i++) if (spanDeg / steps[i] <= most) return steps[i];
+    return 30;
+  }
+  // OpenStreetMap tiles under the pins. Kept between renders so panning doesn't flicker.
+  var TILE_URL = "https://tile.openstreetmap.org/";
+  function tileLayer(v, W, H) {
+    var box = state.tileBox || (state.tileBox = document.createElement("div"));
+    box.className = "tiles";
+    var z = Math.max(0, Math.min(19, Math.round(Math.log2(W / v.spanX * 360 / 256)))), n = Math.pow(2, z), u = 360 / n;
+    var size = u / v.spanX * W;
+    var tx0 = Math.floor((v.x0 + 180) / u), tx1 = Math.floor((v.x0 + v.spanX + 180) / u);
+    var ty0 = Math.max(0, Math.floor((v.y0 + 180) / u)), ty1 = Math.min(n - 1, Math.floor((v.y0 + v.spanY + 180) / u));
+    if ((tx1 - tx0 + 1) * (ty1 - ty0 + 1) > 80) return box;  // too far out to be useful
+    for (var tx = tx0; tx <= tx1; tx++) {
+      for (var ty = ty0; ty <= ty1; ty++) {
+        var key = z + "/" + (((tx % n) + n) % n) + "/" + ty, img = box.querySelector('img[data-k="' + key + '"]');
+        if (!img) {
+          img = document.createElement("img");
+          img.dataset.k = key; img.alt = ""; img.draggable = false;
+          img.referrerPolicy = "strict-origin-when-cross-origin";  // OpenStreetMap asks for a referrer
+          img.onerror = function () { this.style.visibility = "hidden"; };
+          img.src = TILE_URL + key + ".png";
+          box.appendChild(img);
+        }
+        img.style.left = ((tx * u - 180 - v.x0) / v.spanX * W).toFixed(1) + "px";
+        img.style.top = ((ty * u - 180 - v.y0) / v.spanY * H).toFixed(1) + "px";
+        img.style.width = img.style.height = Math.ceil(size + 0.5) + "px";
+        img.dataset.keep = "1";
+      }
+    }
+    Array.prototype.slice.call(box.children).forEach(function (img) {
+      if (img.dataset.keep) delete img.dataset.keep; else box.removeChild(img);
+    });
+    return box;
+  }
+  function attribution() {
+    var a = document.createElement("div");
+    a.className = "attrib";
+    a.innerHTML = '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors';
+    return a;
+  }
   function renderMap() {
     var el = $("map");
-    var ts = state.data.terminals.filter(function (x) { return isNum(x.lat) && isNum(x.lon); });
+    var ts = located();
     var missing = state.data.terminals.length - ts.length;
     $("map-note").textContent = missing ? missing + " without a location" : "";
     if (!state.world) {
@@ -449,33 +609,38 @@
       return;
     }
     var W = el.clientWidth || 600, H = el.clientHeight || 375;
-    var lat0, lat1, lon0, lon1;
-    if (ts.length) {
-      lat0 = Math.min.apply(null, ts.map(function (x) { return x.lat; }));
-      lat1 = Math.max.apply(null, ts.map(function (x) { return x.lat; }));
-      lon0 = Math.min.apply(null, ts.map(function (x) { return x.lon; }));
-      lon1 = Math.max.apply(null, ts.map(function (x) { return x.lon; }));
-    } else { lat0 = -55; lat1 = 75; lon0 = -170; lon1 = 180; }
-    var cosc = Math.cos(((lat0 + lat1) / 2) * Math.PI / 180);
-    var minSpan = 10, spanX = Math.max((lon1 - lon0) * cosc, minSpan), spanY = Math.max(lat1 - lat0, minSpan * 0.6);
-    spanX *= 1.8; spanY *= 1.8;
-    if (spanX / spanY < W / H) spanX = spanY * W / H; else spanY = spanX * H / W;
-    var cx = (lon0 + lon1) / 2 * cosc, cy = -(lat0 + lat1) / 2;
-    var vb = [cx - spanX / 2, cy - spanY / 2, spanX, spanY];
+    var v = mapView(ts, W, H);
+    var vb = [v.x0, v.y0, v.spanX, v.spanY];
     var svg = svgEl("svg", { viewBox: vb.join(" "), preserveAspectRatio: "xMidYMid slice", "aria-hidden": "true" });
-    var d = [];
-    state.world.rings.forEach(function (r) {
-      var parts = [], inView = false;
-      for (var i = 0; i < r.length; i += 2) {
-        var px = r[i] * cosc, py = -r[i + 1];
-        parts.push((i ? "L" : "M") + px.toFixed(2) + "," + py.toFixed(2));
-        if (!inView && px > vb[0] - spanX && px < vb[0] + 2 * spanX && py > vb[1] - spanY && py < vb[1] + 2 * spanY) inView = true;
-      }
-      if (inView) d.push(parts.join("") + "Z");
-    });
-    svg.appendChild(svgEl("path", { d: d.join(""), "class": "land" }));
+    if (!state.land) {  // projected once; panning and zooming only move the viewBox
+      var d = [];
+      state.world.rings.forEach(function (r) {
+        var parts = [];
+        for (var i = 0; i < r.length; i += 2) parts.push((i ? "L" : "M") + r[i].toFixed(3) + "," + (-mercY(r[i + 1])).toFixed(3));
+        d.push(parts.join("") + "Z");
+      });
+      state.land = d.join("");
+    }
+    svg.appendChild(svgEl("path", { d: state.land, "class": "land" }));
     var over = svgEl("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Map of terminal locations" });
-    var P = function (lon, lat) { return [(lon * cosc - vb[0]) / spanX * W, (-lat - vb[1]) / spanY * H]; };
+    var P = function (lon, lat) { return [(lon - vb[0]) / v.spanX * W, (-mercY(lat) - vb[1]) / v.spanY * H]; };
+    // lines of latitude and longitude, so a spot can be read off the map when zoomed in
+    if (state.view) {
+      var lonSpan = v.spanX, step = gridStep(lonSpan, W), nd = step < 0.1 ? 2 : step < 1 ? 1 : 0;
+      var lonA = vb[0], latTop = invLat(vb[1]), latBot = invLat(vb[1] + v.spanY);
+      for (var lo = Math.ceil(lonA / step) * step; lo < lonA + lonSpan; lo += step) {
+        var gx = P(lo, 0)[0];
+        over.appendChild(svgEl("line", { x1: gx, x2: gx, y1: 0, y2: H, "class": "grat" }));
+        var tl = svgEl("text", { x: gx + 3, y: 12, "class": "grat-label" }); tl.textContent = Math.abs(lo).toFixed(nd) + "°" + (lo < 0 ? "W" : "E");
+        over.appendChild(tl);
+      }
+      for (var la = Math.ceil(latBot / step) * step; la < latTop; la += step) {
+        var gy = P(0, la)[1];
+        over.appendChild(svgEl("line", { x1: 0, x2: W, y1: gy, y2: gy, "class": "grat" }));
+        var tt2 = svgEl("text", { x: 4, y: gy - 3, "class": "grat-label" }); tt2.textContent = Math.abs(la).toFixed(nd) + "°" + (la < 0 ? "S" : "N");
+        over.appendChild(tt2);
+      }
+    }
     // group terminals at the same spot so labels don't overlap
     var spots = {};
     ts.forEach(function (x) {
@@ -488,32 +653,105 @@
         var ang = g.length > 1 ? (i / g.length) * 2 * Math.PI : 0, rr = g.length > 1 ? 10 : 0;
         var px = p[0] + Math.cos(ang) * rr, py = p[1] + Math.sin(ang) * rr;
         if (x.terminal_id === state.selected) over.appendChild(svgEl("circle", { cx: px, cy: py, r: 11, "class": "pin-ring" }));
-        var c = svgEl("circle", { cx: px, cy: py, r: 7, "class": "pin fill-" + (STATUS[x.status] || STATUS.New).cls, tabindex: 0 });
+        var c = svgEl("circle", { cx: px, cy: py, r: 7, "class": "pin fill-" + (STATUS[x.status] || STATUS.New).cls, tabindex: state.picking ? -1 : 0 });
         c.addEventListener("mousemove", function (ev) {
           showTip("<b>" + esc(x.name) + "</b><div>" + esc(x.site || "") + "</div><div>" + esc(x.status) +
-            (x.status === "Offline" ? "" : " · " + plain(x.latency_ms, 0, " ms")) + "</div>", ev.clientX, ev.clientY);
+            (x.status === "Offline" ? "" : " · " + plain(x.latency_ms, 0, " ms")) + "</div><div class=\"muted\">" +
+            esc(LOC_SOURCES[x.location_source] || "") + "</div>", ev.clientX, ev.clientY);
         });
         c.addEventListener("mouseleave", hideTip);
-        c.addEventListener("click", function () { select(x.terminal_id); });
+        c.addEventListener("click", function () { if (!state.dragged) select(x.terminal_id); });
         over.appendChild(c);
       });
       var lbl = svgEl("text", { x: p[0] + (g.length > 1 ? 22 : 12), y: p[1] + 4, "class": "pin-label" });
       lbl.textContent = g[0].site || g.map(function (x) { return x.name; }).join(", ");
       over.appendChild(lbl);
     });
+    if (state.picking && state.draft) {
+      var dp = P(state.draft.lon, state.draft.lat);
+      over.appendChild(svgEl("path", { d: "M" + dp[0] + "," + (dp[1] - 16) + "v32M" + (dp[0] - 16) + "," + dp[1] + "h32", "class": "draft-cross" }));
+      over.appendChild(svgEl("circle", { cx: dp[0], cy: dp[1], r: 6, "class": "draft-pin" }));
+    }
     over.style.position = "absolute";
     over.style.inset = "0";
-    var nodes = [svg, over];
-    if (!ts.length) {
+    var nodes = [svg];
+    if (state.streets) nodes.push(tileLayer(v, W, H), attribution());
+    nodes.push(over);
+    var tools = document.createElement("div");
+    tools.className = "map-tools";
+    tools.innerHTML = '<button type="button" class="btn icon text" data-zoom="streets" aria-pressed="' + state.streets +
+      '" title="Street map from OpenStreetMap (needs internet)">Streets</button><button type="button" class="btn icon" data-zoom="in" aria-label="Zoom in" title="Zoom in">+</button>' +
+      '<button type="button" class="btn icon" data-zoom="out" aria-label="Zoom out" title="Zoom out">−</button>' +
+      (state.view ? '<button type="button" class="btn icon" data-zoom="fit" aria-label="Show all terminals" title="Show all terminals">⤢</button>' : "");
+    nodes.push(tools);
+    if (state.picking) {
+      var x = byId(state.picking), bar = document.createElement("div");
+      bar.className = "pick-bar";
+      bar.innerHTML = (state.draft
+        ? "<span><b>" + esc(x ? x.name : "") + "</b> at <span class=\"num\">" + state.draft.lat.toFixed(5) + ", " + state.draft.lon.toFixed(5) +
+          "</span><span class=\"long\">. Click again to adjust</span>.</span><span class=\"pick-btns\"><button type=\"button\" class=\"btn primary\" data-act=\"save-loc\">Save</button>"
+        : "<span>Click where <b>" + esc(x ? x.name : "the terminal") + "</b> is<span class=\"long\">. Drag to move, scroll or +/− to zoom in for accuracy</span>.</span><span class=\"pick-btns\">") +
+        '<button type="button" class="btn" data-act="cancel-pick">Cancel</button></span>';
+      nodes.push(bar);
+    } else if (!ts.length) {
       var e = document.createElement("div");
       e.className = "map-empty";
       e.textContent = state.data.terminals.length
-        ? "No locations yet. Turn on location access in the Starlink app (Settings, Advanced) to place terminals on the map."
+        ? "No locations yet. Select a terminal and choose Set on map, add a GPS to the Pi, or turn on location access in the Starlink app."
         : "Terminals appear here once they report a location.";
       nodes.push(e);
     }
+    el.classList.toggle("picking", !!state.picking);
     el.replaceChildren.apply(el, nodes);
   }
+  // drag to pan; a click without a drag places the pin while picking
+  (function () {
+    var el = $("map"), start = null;
+    el.addEventListener("pointerdown", function (ev) {
+      if (ev.button !== 0 || ev.target.closest("button")) return;
+      start = { x: ev.clientX, y: ev.clientY, view: null };
+      state.dragged = false;
+    });
+    el.addEventListener("pointermove", function (ev) {
+      if (!start) return;
+      var dx = ev.clientX - start.x, dy = ev.clientY - start.y;
+      if (!state.dragged && Math.abs(dx) + Math.abs(dy) < 5) return;
+      if (!state.dragged) {
+        state.dragged = true;
+        var W = el.clientWidth, H = el.clientHeight, v = mapView(located(), W, H);
+        start.view = { cx: v.cx, cy: v.cy, spanX: v.spanX, W: W, H: H };
+        el.setPointerCapture(ev.pointerId);
+        hideTip();
+      }
+      var s = start.view, k = s.spanX / s.W;
+      state.view = { spanX: s.spanX, cx: s.cx - dx * k, cy: s.cy - dy * k };
+      if (!start.raf) start.raf = requestAnimationFrame(function () { if (start) start.raf = 0; renderMap(); });
+    });
+    function end(ev) {
+      if (!start) return;
+      var wasDrag = state.dragged;
+      start = null;
+      if (wasDrag || !state.picking || ev.type !== "pointerup" || ev.target.closest("button")) return;
+      var r = el.getBoundingClientRect(), v = mapView(located(), r.width, r.height);
+      var lon = v.x0 + (ev.clientX - r.left) / r.width * v.spanX;
+      var lat = invLat(v.y0 + (ev.clientY - r.top) / r.height * v.spanY);
+      lon = ((lon + 540) % 360) - 180;
+      if (lat < -85 || lat > 85) return;
+      state.draft = { lat: lat, lon: lon };
+      state.draftText = lat.toFixed(5) + ", " + lon.toFixed(5);
+      state.locMsg = "";
+      renderMap();
+      renderDetail();
+    }
+    el.addEventListener("pointerup", end);
+    el.addEventListener("pointercancel", end);
+    el.addEventListener("wheel", function (ev) {
+      if (!state.picking && !state.view) return;  // leave page scrolling alone until the map is in use
+      ev.preventDefault();
+      var r = el.getBoundingClientRect();
+      zoomMap(ev.deltaY > 0 ? 1.25 : 0.8, (ev.clientX - r.left) / r.width, (ev.clientY - r.top) / r.height);
+    }, { passive: false });
+  })();
 
   // ------------------------------------------------------------ heatmap
   function renderHeatmap() {
@@ -591,6 +829,7 @@
   // ------------------------------------------------------------ interaction
   function select(id) {
     if (id === state.selected) return;
+    if (state.picking) { state.picking = null; state.draft = null; state.draftText = ""; state.locMsg = ""; }
     state.selected = id;
     state.series = null;
     renderList();
@@ -606,8 +845,36 @@
     else if (b.dataset.id) select(b.dataset.id);
     else if (b.dataset.h) { state.hours = +b.dataset.h; state.series = null; renderDetail(); loadSeries(); }
     else if (b.id === "refresh") load();
+    else if (b.dataset.zoom === "in") zoomMap(0.5);
+    else if (b.dataset.zoom === "out") zoomMap(2);
+    else if (b.dataset.zoom === "fit") { state.view = null; renderMap(); }
+    else if (b.dataset.zoom === "streets") {
+      state.streets = !state.streets;
+      try { localStorage.setItem("streets", state.streets ? "on" : "off"); } catch (e) { /* private mode */ }
+      renderMap();
+    }
+    else if (b.dataset.act === "pick") startPick();
+    else if (b.dataset.act === "cancel-pick") stopPick();
+    else if (b.dataset.act === "save-loc") saveLocation();
+    else if (b.dataset.act === "unpin") removePin();
+  });
+  document.addEventListener("input", function (ev) {
+    if (ev.target.id !== "loc-input") return;
+    state.draftText = ev.target.value;
+    var p = parseCoords(state.draftText);
+    if (p) {  // show typed coordinates on the map as well
+      state.draft = p;
+      var el = $("map"), v = mapView(located(), el.clientWidth || 600, el.clientHeight || 375);
+      var x = p.lon, y = -mercY(p.lat);
+      if (x < v.x0 || x > v.x0 + v.spanX || y < v.y0 || y > v.y0 + v.spanY) centerMap(p.lat, p.lon, 4);
+      renderMap();
+    }
   });
   document.addEventListener("keydown", function (ev) {
+    if (ev.target.id === "loc-input" && ev.key === "Enter") { ev.preventDefault(); saveLocation(); }
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && state.picking) { stopPick(); return; }
     if (ev.key === "Escape") { hideTip(); var m = document.querySelector("details.menu[open]"); if (m) m.open = false; }
     if ((ev.key === "Enter" || ev.key === " ") && ev.target.classList && ev.target.classList.contains("pin")) ev.target.dispatchEvent(new MouseEvent("click"));
   });
