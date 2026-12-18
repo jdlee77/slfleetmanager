@@ -98,7 +98,7 @@ step "Collecting the Starlink package and Python wheels for Python $PY_VERSION (
 STAGE="$WORK/stage"
 rm -rf "$STAGE"
 mkdir -p "$STAGE/opt/starlink-setup"
-(cd "$REPO" && tar cf - --exclude='__pycache__' wizard.sh export-csv.sh setup-single-pi.sh README.md agent receiver) \
+(cd "$REPO" && tar cf - --exclude='__pycache__' wizard.sh export-csv.sh setup-single-pi.sh README.md agent receiver incontrol) \
   | tar xf - -C "$STAGE/opt/starlink-setup"
 python3 -m pip download -q -d "$STAGE/opt/starlink-setup/wheels" --only-binary=:all: \
   --platform manylinux_2_28_aarch64 --platform manylinux_2_17_aarch64 --platform manylinux2014_aarch64 \

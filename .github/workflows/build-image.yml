@@ -16,6 +16,7 @@ on:
       - "image/**"
       - "agent/**"
       - "receiver/**"
+      - "incontrol/**"
       - "wizard.sh"
       - ".github/workflows/build-image.yml"
 

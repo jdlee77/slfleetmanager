@@ -14,6 +14,7 @@ CSV files the fleet dashboard prototype uses.
 | `agent/` | The agent, its config template, systemd service and Pi installer |
 | `receiver/` | The central receiver (Python standard library only), its service and installer |
 | `receiver/web/` | The web dashboard the receiver serves (no outside libraries or downloads) |
+| `incontrol/` | Peplink InControl 2 connector: reads Starlink status from your Peplink routers, no Pi needed at those sites (see `incontrol/README.md`) |
 | `image/` | Builds a ready-made SD card image for Raspberry Pi Imager (see `image/README.md`) |
 | `tests/` | End-to-end tests with a fake dish: `python3 -m unittest discover -s tests -v` |
 
@@ -190,6 +191,12 @@ To try the whole chain without a dish, add `--simulate` to the `--once` command,
 
 Starlink uses carrier-grade NAT, so nothing connects in to the Pi. The agent only makes
 outbound connections. Use Tailscale if you need to log in to a Pi remotely.
+
+## Peplink routers (InControl 2)
+
+Sites with a Peplink router don't need a Pi: the InControl connector reads each router's
+Starlink status from InControl 2 and sends it to the receiver like an agent would. It runs
+on the receiver Pi. See `incontrol/README.md`.
 
 ## Two dishes
 
