@@ -1,4 +1,4 @@
-# Starlink fleet manager (Raspberry Pi 5)
+# Starlink fleet manager (Raspberry Pi)
 
 A Raspberry Pi at each site reads its Starlink dish over the local network and
 sends the readings to a central receiver. The receiver works out outages,
@@ -6,7 +6,7 @@ reboots, firmware updates and alerts, serves a web dashboard, and exports the
 CSV files the fleet dashboard prototype uses.
 
 ```
-[Dish] --local gRPC--> [Pi 5 agent] --HTTPS, outbound only--> [Receiver + SQLite] --> [Web dashboard / CSV]
+[Dish] --local gRPC--> [Pi agent] --HTTPS, outbound only--> [Receiver + SQLite] --> [Web dashboard / CSV]
 ```
 
 | Folder | What it is |
@@ -18,6 +18,22 @@ CSV files the fleet dashboard prototype uses.
 | `image/` | Builds a ready-made SD card image for Raspberry Pi Imager (see `image/README.md`) |
 | `updater/` | Software updates from GitHub releases: the root updater, its systemd units and installer |
 | `tests/` | End-to-end tests with a fake dish: `python3 -m unittest discover -s tests -v` |
+
+## Which Raspberry Pi
+
+Any Raspberry Pi that runs the 64-bit Raspberry Pi OS:
+
+| Model | Good for | Notes |
+|---|---|---|
+| Pi 5 (any memory) | Everything, including the central receiver | Official 27 W USB-C supply; Active Cooler in a hot enclosure |
+| Pi 4 (1 GB or more) | Everything | Official 15 W USB-C supply |
+| Pi 3 B / B+ / A+ | A field Pi, or one site with its own dashboard | 2.5 A micro-USB supply |
+| Pi Zero 2 W | A field Pi, or one site with its own dashboard | 512 MB memory. Wi-Fi only, 2.4 GHz only: Ethernet or a USB GPS needs a micro-USB OTG adapter. 2.5 A micro-USB supply. First-boot setup takes longer |
+
+Not supported: Pi Zero, Zero W and Pi 1/2, which can't run the 64-bit OS the
+agent needs. A central receiver for many sites is best on a Pi 4 or 5 (or a
+server). In Raspberry Pi Imager, pick your model; for the Zero 2 W choose
+**Raspberry Pi Zero 2 W**.
 
 ## What the agent collects
 
@@ -148,7 +164,7 @@ agent and `VERSION` in the InControl connector; a test checks they match), merge
 `main`, then push a tag `v<VERSION>`. The workflow refuses a tag that doesn't match
 `VERSION`, and attaches the update bundle and the SD card image to the release.
 
-## Manual setup: everything on one Pi 5
+## Manual setup: everything on one Pi
 
 For a single site, or to try it out, the receiver can run on the same Pi as the agent.
 
@@ -196,7 +212,7 @@ The receiver listens on `127.0.0.1:8080`. Choose one way to reach it:
 
 Check it: `curl http://127.0.0.1:8080/healthz` prints `ok`.
 
-## 2. Set up the Pi 5
+## 2. Set up the Pi
 
 1. Flash **Raspberry Pi OS Lite (64-bit)** with Raspberry Pi Imager. In its settings,
    set a hostname (e.g. `pi-home`), turn on SSH, and enter the Starlink Wi-Fi details.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Install the Starlink field agent on a Raspberry Pi 5 running
-# Raspberry Pi OS (Bookworm or later, 64-bit).
+# Install the Starlink field agent on a Raspberry Pi (5, 4, 3 or Zero 2 W)
+# running Raspberry Pi OS (Bookworm or later, 64-bit).
 #
 #   sudo ./install.sh              install or upgrade
 #   sudo ./install.sh --readonly   also make the SD card read-only (run last,

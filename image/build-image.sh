@@ -167,7 +167,7 @@ entry = {
     "extract_sha256": "$EXTRACT_SHA",
     "image_download_size": $DL_SIZE,
     "image_download_sha256": "$DL_SHA",
-    "devices": ["pi5-64bit", "pi4-64bit"],
+    "devices": ["pi5-64bit", "pi4-64bit", "pi3-64bit"],
     "init_format": "cloudinit-rpi",
 }
 json.dump({"os_list": [entry]}, open(sys.argv[1], "w"), indent=2)

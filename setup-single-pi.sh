@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the receiver and the agent on one Raspberry Pi 5 and connect them.
+# Install the receiver and the agent on one Raspberry Pi and connect them.
 #
 #   sudo ./setup-single-pi.sh --site "Home" --region "Central" --dish-name "Gen2"
 #

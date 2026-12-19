@@ -1,6 +1,6 @@
 # Starlink fleet SD card image
 
-A ready-made SD card for a Raspberry Pi 5 (or 4): Raspberry Pi OS Lite (64-bit)
+A ready-made SD card for a Raspberry Pi 5, 4, 3 or Zero 2 W: Raspberry Pi OS Lite (64-bit)
 with the Starlink agent, receiver and web dashboard already on it. You write it
 with Raspberry Pi Imager, fill in one settings file, and boot. The Pi sets
 itself up on first boot, with no internet needed for the Starlink parts.
@@ -17,7 +17,8 @@ The `.sha256` file next to it holds the checksum, if you want to check the downl
 
 ## 2. Write it with Raspberry Pi Imager
 
-1. Open Raspberry Pi Imager (version 2.0 or later) and choose **Raspberry Pi 5**.
+1. Open Raspberry Pi Imager (version 2.0 or later) and choose your model, for
+   example **Raspberry Pi 5** or **Raspberry Pi Zero 2 W**.
 2. For the operating system, scroll to the bottom and choose **Use custom**, then
    pick the `.img.xz` file. There's no need to unpack it.
 3. Choose your SD card.
@@ -26,7 +27,8 @@ The `.sha256` file next to it holds the checksum, if you want to check the downl
      `http://pi-home.local:8080/`.
    - **Username and password**, so you can log in over SSH later.
    - **Wi-Fi**, only if the Pi won't be on Ethernet: the Starlink router's
-     network (or the Mini's).
+     network (or the Mini's). A Zero 2 W has no Ethernet port and joins
+     2.4 GHz Wi-Fi only.
    - **SSH** turned on.
 5. Write the card.
 
