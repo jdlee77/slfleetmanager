@@ -1,5 +1,8 @@
 # Starlink fleet manager (Raspberry Pi)
 
+> **New to this? Install with Claude's help:** copy [`INSTALL-WITH-CLAUDE.md`](INSTALL-WITH-CLAUDE.md)
+> into a new Claude chat and it walks you through the install one step at a time.
+
 A Raspberry Pi at each site reads its Starlink dish over the local network and
 sends the readings to a central receiver. The receiver works out outages,
 reboots, firmware updates and alerts, serves a web dashboard, and exports the
@@ -156,7 +159,7 @@ A read-only SD card can't take updates until read-only mode is off.
 
 | Task | Command |
 |---|---|
-| See the updater's state | `starlink-update status` |
+| See the updater's state | `sudo starlink-update status` |
 | Check now | `sudo starlink-update check` |
 | Install the latest release | `sudo starlink-update install` |
 | Follow an update | `journalctl -u starlink-update -f` |
