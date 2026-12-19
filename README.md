@@ -98,10 +98,12 @@ a map, a 24-hour connection history, outages and activity, and refreshes every
 
 - **Needs attention.** The terminal list puts the most urgent first, with the
   reasons on each row: offline (and for how long), a failed or unfinished
-  firmware update, firmware 14 or more days older than the newest any dish in
-  the fleet runs (Starlink names firmware by build date; it publishes no
-  "current" version, so the fleet's newest is the yardstick), no firmware update
-  in 30 days, Pi software older than the latest release, and no map position.
+  firmware update, firmware out of date (30 or more days older than the newest
+  any dish in the fleet runs is a warning, 60 or more is critical; Starlink names
+  firmware by build date and publishes no "current" version, so the fleet's
+  newest is the yardstick), no firmware update in 30 days, Pi software older than
+  the latest release, and no map position. A terminal set to **Incident only**
+  isn't flagged for being offline: that's its normal state between incidents.
   The **Needs attention** filter and summary tile count the warnings and
   critical ones.
 - **Last seen.** An offline terminal's detail panel shows what the dish reported
@@ -116,8 +118,43 @@ a map, a 24-hour connection history, outages and activity, and refreshes every
   into a briefing or email: counts by status and region, uptime and latency, the
   needs-attention list with custodians, and outages in the last 24 hours.
 
-`terminals.csv` keeps the prototype's columns first and adds `needs_attention`
-and the custodian columns after them.
+`terminals.csv` keeps the prototype's columns first and adds `needs_attention`,
+the custodian columns and `deployment` (`always` or `incident`) after them.
+
+### Email notifications
+
+**Admin → Email notifications** emails the admins, and each terminal's custodian,
+when a terminal needs attention. Turn it on there, give the admin addresses and a
+mail account to send from (Gmail works: `smtp.gmail.com`, port 587, STARTTLS, and
+an [app password](https://support.google.com/accounts/answer/185833)), then
+**Send test email**. The password is kept in `/var/lib/starlink-receiver/smtp-password`,
+readable only by the receiver.
+
+| Problem | Admins | Custodian (default) |
+|---|---|---|
+| Firmware 30+ days out of date (warning) | yes | yes |
+| Firmware 60+ days out of date (critical) | yes | yes |
+| Firmware update failed | yes | no |
+| Offline longer than 60 minutes, **always-on terminals only** | yes | no |
+| A field Pi's software update failed | yes | – |
+
+Each box can be turned on or off, and the day counts changed. How often:
+
+- **Once when a problem starts, at once when it gets worse** (warning to critical),
+  then a reminder every 7 days while it lasts (0 turns reminders off), and an email
+  to the admins (and a thank-you to the custodian) when it clears.
+- Everything due at the same time goes in **one email per person**. Custodians only
+  get emails about their own terminals, only between 08:00 and 20:00 (the Pi's time),
+  with **Reply-To** set to the admins.
+- An optional **daily summary** to the admins at 07:00, sent only when something
+  needs attention.
+
+Per terminal, in its details under **Emails**: **Always on** or **Incident only**
+(offline is normal, so no offline emails, but firmware reminders still go out so the
+kit is ready when it's needed), **Email reminders to the custodian**, and **Mute all
+emails**. Each terminal's events show every email sent. For texts, a phone's
+email-to-text address can be added as an admin email, but carriers delay or drop
+those; a cellular modem on the Pi would be the reliable way.
 
 The page is plain HTTP, which is fine on your own network. Over the internet,
 reach it through Tailscale or put HTTPS in front (see Step 8 of the setup guide).

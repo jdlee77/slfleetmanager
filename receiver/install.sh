@@ -10,6 +10,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 id starlink-receiver &>/dev/null || useradd --system --no-create-home --shell /usr/sbin/nologin starlink-receiver
 install -d -m 755 /opt/starlink-receiver
 install -m 755 "$HERE/starlink_receiver.py" /opt/starlink-receiver/starlink_receiver.py
+install -m 644 "$HERE/starlink_notify.py" /opt/starlink-receiver/starlink_notify.py
 install -d -m 755 /opt/starlink-receiver/web
 install -m 644 "$HERE"/web/* /opt/starlink-receiver/web/
 [[ -f "$HERE/../VERSION" ]] && install -m 644 "$HERE/../VERSION" /opt/starlink-receiver/VERSION

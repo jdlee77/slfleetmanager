@@ -61,7 +61,8 @@ class AttentionTest(unittest.TestCase):
         old = rows["old"]
         self.assertEqual(self.keys(old)[:2], ["offline", "firmware_behind"])
         self.assertIn("Offline 3 days", old["needs_attention"])
-        self.assertIn("69 days behind", old["needs_attention"])
+        self.assertIn("Firmware 69 days out of date", old["needs_attention"])
+        self.assertEqual(old["attention"][1]["level"], "critical")               # 60 days or more
         self.assertIn("No custodian on file", old["needs_attention"])
         self.assertGreater(old["attention_score"], rows["new"]["attention_score"])
         self.assertEqual(self.store.fleet_reference()["firmware_newest"], NEW_FW)
@@ -128,8 +129,8 @@ class AttentionTest(unittest.TestCase):
         self.store.ingest(AGENT, [reading("c", 1, lat=None, lon=None)])
         self.store.set_custodian("c", {"name": "Sam", "phone": "", "email": "sam@example.org", "notes": "Gate code at HQ"})
         lines = self.store.terminals_csv().splitlines()
-        self.assertTrue(lines[0].endswith("needs_attention,custodian_name,custodian_phone,custodian_email,custodian_notes"))
-        self.assertTrue(lines[1].endswith("No map position,Sam,,sam@example.org,Gate code at HQ"))
+        self.assertTrue(lines[0].endswith("needs_attention,custodian_name,custodian_phone,custodian_email,custodian_notes,deployment"))
+        self.assertTrue(lines[1].endswith("No map position,Sam,,sam@example.org,Gate code at HQ,always"))
 
     def test_database_from_before_v04(self):
         import sqlite3

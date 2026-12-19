@@ -335,3 +335,19 @@ code { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; back
 .push { font-size: 13px; max-width: 34ch; }
 .push svg { width: 13px; height: 13px; vertical-align: -2px; margin-right: 4px; }
 .push-actions { display: flex; gap: 6px; margin-top: 6px; }
+
+/* Email notifications */
+#adm-notify { margin-top: 16px; }
+.ntf-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+@media (max-width: 860px) { .ntf-cols { grid-template-columns: 1fr; } }
+.ntf-cols label.small { display: block; margin: 10px 0 4px; }
+.ntf-cols input.search, .ntf-cols textarea.search, .ntf-cols select.search { width: 100%; box-sizing: border-box; }
+.ntf-row { display: grid; grid-template-columns: 7em 1fr; gap: 10px; }
+.ntf-when p { margin: 8px 0; }
+.ntf-when .check { margin: 8px 0; flex-wrap: wrap; }
+input.num-in, .check input.num-in { width: 5em !important; height: auto; display: inline-block; padding: 3px 6px; margin: 0 2px; }
+.ntf-when p { line-height: 1.9; }
+.ok-msg { color: var(--text-secondary); }
+.ntf-rules td input { width: 16px; height: 16px; accent-color: var(--accent); }
+select.sel { padding: 6px 8px; margin-bottom: 6px; max-width: 100%; }
+.info-list dd .check.small { margin: 4px 0; font-size: 13px; }

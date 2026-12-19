@@ -33,7 +33,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-AGENT_VERSION = "0.5.0"
+AGENT_VERSION = "0.6.0"
 log = logging.getLogger("starlink-agent")
 
 
