@@ -19,6 +19,7 @@
   <div class="top-right">
     <span id="freshness" class="fresh" role="status" aria-live="polite"></span>
     <button id="refresh" class="btn" type="button" title="Refresh now">Refresh</button>
+    <button id="sitrep" class="btn" type="button" title="A plain-text status report (SITREP) to copy into a briefing or email">SITREP</button>
     <a id="admin-link" class="btn" href="#admin">Admin</a>
     <details class="menu">
       <summary class="btn">Export</summary>
@@ -90,6 +91,13 @@
 
   <footer class="foot muted small" id="foot"></footer>
 </main>
+
+<dialog id="textdlg" class="textdlg" aria-labelledby="textdlg-title">
+  <div class="card-head"><h2 id="textdlg-title">Text</h2><button id="textdlg-close" class="btn small-btn" type="button">Close</button></div>
+  <p id="textdlg-note" class="small muted"></p>
+  <textarea id="textdlg-text" class="search" rows="16" spellcheck="true" aria-labelledby="textdlg-title"></textarea>
+  <div class="loc-actions"><button id="textdlg-copy" class="btn primary" type="button">Copy</button><span id="textdlg-msg" class="small muted" role="status"></span></div>
+</dialog>
 
 <div id="tip" class="tip" role="tooltip" hidden></div>
 <script src="app.js"></script>

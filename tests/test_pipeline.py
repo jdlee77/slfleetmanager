@@ -226,7 +226,9 @@ class PipelineTest(unittest.TestCase):
     def test_csv_columns_match_dashboard(self):
         self.cycle()
         dash_cols = "terminal_id,name,site,region,lat,lon,hardware,plan,status,latency_ms,downlink_mbps,uplink_mbps,obstruction_pct,uptime_24h_pct,data_used_gb,data_allowance_gb,software_version,update_state,hours_since_reboot,alerts,last_seen"
-        self.assertEqual(self.get("/v1/terminals.csv").splitlines()[0], dash_cols)
+        # the prototype's columns come first and in order; v0.4 adds attention and custodian columns after them
+        self.assertEqual(self.get("/v1/terminals.csv").splitlines()[0],
+                         dash_cols + ",needs_attention,custodian_name,custodian_phone,custodian_email,custodian_notes")
         self.assertEqual(self.get("/v1/hourly.csv").splitlines()[0], "terminal_id,hour,state,latency_ms,downlink_mbps")
         self.assertEqual(self.get("/v1/outages.csv").splitlines()[0], "terminal_id,name,site,start,end,duration_min,cause,ongoing")
         self.assertEqual(self.get("/v1/events.csv").splitlines()[0], "time,terminal_id,name,site,kind,detail,severity")

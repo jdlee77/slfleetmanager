@@ -309,3 +309,23 @@ a.btn { text-decoration: none; color: inherit; display: inline-block; }
 .tbl td { padding: 8px 8px 8px 0; border-bottom: 1px solid var(--grid); vertical-align: top; }
 code { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--surface-2); padding: 1px 4px; border-radius: 4px; }
 .tbl td.ver { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* v0.4: needs attention, custodian, text dialog */
+.whys { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px; }
+.why { display: inline-flex; align-items: center; gap: 4px; padding: 1px 8px; border-radius: 999px; font-size: 11.5px; border: 1px solid var(--line); background: var(--surface-2); color: var(--text-primary); }
+.why svg { width: 11px; height: 11px; flex: none; }
+.why.lvl-critical { border-color: color-mix(in srgb, var(--critical) 45%, var(--line)); background: color-mix(in srgb, var(--critical) 10%, var(--surface-1)); }
+.why.lvl-warning { border-color: color-mix(in srgb, var(--warning) 55%, var(--line)); background: color-mix(in srgb, var(--warning) 12%, var(--surface-1)); }
+.why.lvl-info { color: var(--text-secondary); }
+.attn { margin-top: 10px; padding: 8px 12px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); }
+.attn-h { font-size: 12px; font-weight: 600; margin-bottom: 6px; }
+.cust-form label { display: block; margin: 6px 0 3px; }
+.cust-form input, .cust-form textarea { margin: 0; font: inherit; }
+.cust-form textarea { resize: vertical; }
+.cust-notes { white-space: pre-wrap; margin-top: 2px; }
+.textdlg { width: min(640px, calc(100vw - 24px)); border: 1px solid var(--line); border-radius: 14px; padding: 16px; background: var(--surface-1); color: var(--text-primary); box-shadow: 0 10px 40px rgba(0, 0, 0, .25); }
+.textdlg::backdrop { background: rgba(0, 0, 0, .35); }
+.textdlg textarea { font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; resize: vertical; margin: 6px 0 0; }
+.textdlg p { margin: 4px 0 0; }
+.textdlg .loc-actions { align-items: center; margin-top: 10px; }
+.stat .v svg { width: 13px; height: 13px; vertical-align: -2px; margin-right: 4px; }
