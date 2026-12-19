@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import random
+import re
 import signal
 import socket
 import sys
@@ -32,7 +33,7 @@ import urllib.error
 import urllib.request
 import zlib
 
-AGENT_VERSION = "0.4.0"
+AGENT_VERSION = "0.5.0"
 log = logging.getLogger("starlink-agent")
 
 
@@ -258,7 +259,7 @@ class Outbox:
             log.warning("could not write spool %s: %s", self.spool_path, e)
 
 
-def post_batch(url: str, token: str, payload: dict, timeout: float) -> None:
+def post_batch(url: str, token: str, payload: dict, timeout: float) -> dict:
     body = json.dumps(payload).encode()
     req = urllib.request.Request(url, data=body, method="POST", headers={
         "Content-Type": "application/json",
@@ -268,17 +269,24 @@ def post_batch(url: str, token: str, payload: dict, timeout: float) -> None:
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         if resp.status >= 300:
             raise urllib.error.HTTPError(url, resp.status, "unexpected status", resp.headers, None)
+        try:
+            reply = json.loads(resp.read(65536) or b"{}")
+        except ValueError:
+            reply = {}
+    return reply if isinstance(reply, dict) else {}
 
 
-def flush(outbox: Outbox, cfg: dict, agent_meta: dict) -> int:
-    """Send queued readings oldest first, in batches. Returns how many were sent."""
-    sent = 0
+def flush(outbox: Outbox, cfg: dict, agent_meta: dict) -> tuple[int, dict | None]:
+    """Send queued readings oldest first, in batches. Returns how many were sent, and
+    the update the receiver asked for in its last reply (or None)."""
+    sent, order = 0, None
     batch_size = int(cfg.get("batch_size", 200))
     while outbox.q:
         batch = [outbox.q[i] for i in range(min(batch_size, len(outbox.q)))]
         try:
-            post_batch(cfg["receiver_url"], cfg["token"], {"agent": agent_meta, "readings": batch},
-                       float(cfg.get("http_timeout_s", 15)))
+            reply = post_batch(cfg["receiver_url"], cfg["token"], {"agent": agent_meta, "readings": batch},
+                               float(cfg.get("http_timeout_s", 15)))
+            order = reply.get("update") if isinstance(reply.get("update"), dict) else order
         except urllib.error.HTTPError as e:
             if e.code in (400, 413, 422):
                 log.error("receiver rejected a batch (%s); dropping %d readings", e.code, len(batch))
@@ -291,7 +299,72 @@ def flush(outbox: Outbox, cfg: dict, agent_meta: dict) -> int:
         for _ in batch:
             outbox.q.popleft()
         sent += len(batch)
-    return sent
+    return sent, order
+
+
+# ---------------------------------------------------------------- remote updates
+
+UPDATER_STATUS = "/var/lib/starlink-update/status.json"
+UPDATE_REQUEST = "/var/lib/starlink-agent/update-request.json"
+
+
+def updater_status(path: str) -> dict | None:
+    """What this Pi's updater last said (its status.json is world-readable and holds no secrets),
+    trimmed to what the central dashboard shows. None when there's no updater."""
+    try:
+        with open(path) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(st, dict):
+        return None
+    last = st.get("last_result") if isinstance(st.get("last_result"), dict) else None
+    out = {"state": st.get("state"), "message": str(st.get("message") or "")[:300], "installed": st.get("installed"),
+           "auto_install": bool(st.get("auto_install")), "token_set": bool(st.get("token_set")),
+           "target": st.get("target"), "updated_at": st.get("updated_at"),
+           "last_result": {k: last.get(k) for k in ("tag", "ok", "at")} if last else None}
+    return {k: (v[:60] if isinstance(v, str) and k != "message" else v) for k, v in out.items()}
+
+
+class UpdateOrders:
+    """Passes an update the central dashboard asked for to this Pi's updater, once per order.
+
+    The receiver repeats the order in every reply until this Pi reports the new version, so
+    the id of the last order handed over is kept next to the request file."""
+
+    def __init__(self, request_path: str):
+        self.request_path = request_path
+        self.seen_path = os.path.join(os.path.dirname(request_path), "update-order-id")
+        try:
+            with open(self.seen_path) as f:
+                self.seen = f.read().strip()
+        except OSError:
+            self.seen = ""
+
+    def handle(self, order: dict | None) -> bool:
+        if not order:
+            return False
+        oid, tag = order.get("id"), order.get("tag")
+        if not (isinstance(oid, str) and re.fullmatch(r"[A-Za-z0-9]{8,64}", oid)
+                and isinstance(tag, str) and re.fullmatch(r"v?\d+(\.\d+){0,3}[A-Za-z0-9.\-]*", tag)):
+            log.warning("ignored a malformed update order from the receiver")
+            return False
+        if oid == self.seen:
+            return False
+        try:
+            tmp = self.request_path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump({"action": "install", "tag": tag, "id": oid,
+                           "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}, f)
+            os.replace(tmp, self.request_path)   # starlink-update.path sees it and runs the updater
+            with open(self.seen_path, "w") as f:
+                f.write(oid + "\n")
+        except OSError as e:
+            log.warning("could not pass the update to the updater (%s)", e)
+            return False
+        self.seen = oid
+        log.info("the receiver asked for software %s; handed to the updater", tag)
+        return True
 
 
 # ---------------------------------------------------------------- main loop
@@ -324,7 +397,9 @@ def main() -> None:
     fixed = {d.name: fixed_position(entry) or fixed_position(cfg) for d, entry in zip(dishes, cfg["dish"])}
     gps = Gpsd(cfg["gpsd"]) if cfg.get("gpsd") else None
     agent_meta = {"agent_id": cfg.get("agent_id") or socket.gethostname(), "site": cfg["site"],
-                  "region": cfg.get("region", ""), "version": AGENT_VERSION, "interval_s": interval}
+                  "region": cfg.get("region", ""), "version": AGENT_VERSION, "interval_s": interval,
+                  "remote_update": True}
+    status_path = cfg.get("updater_status_path", UPDATER_STATUS)
 
     if a.once:
         fix = gps.position() if gps else None
@@ -334,6 +409,7 @@ def main() -> None:
 
     spool = cfg.get("spool_path")  # e.g. /var/lib/starlink-agent/outbox.jsonl
     outbox = Outbox(int(cfg.get("max_queued", 20000)), spool)
+    orders = UpdateOrders(cfg.get("update_request_path", UPDATE_REQUEST))
     stop = {"now": False}
     signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
     signal.signal(signal.SIGINT, lambda *_: stop.update(now=True))
@@ -352,7 +428,10 @@ def main() -> None:
             except Exception:  # never let one bad reading kill the agent
                 log.exception("[%s] unexpected error reading dish", d.name)
         outbox.add(readings)
-        sent = flush(outbox, cfg, agent_meta)
+        agent_meta["updater"] = updater_status(status_path)
+        sent, order = flush(outbox, cfg, agent_meta)
+        if agent_meta["updater"] is not None:   # no updater on this Pi: nothing to hand an order to
+            orders.handle(order)
         cycles += 1
         if spool and (outbox.q or cycles % 10 == 0):
             outbox.save()

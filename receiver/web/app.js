@@ -1130,15 +1130,40 @@
 
     var latest = rel ? rel.tag : u.installed;
     var agents = d.agents || [];
+    var behindPis = agents.filter(function (a) { return a.kind === "pi" && !a.push && a.version && rel && vcmp(a.version, rel.tag) < 0; });
+    var pushIcon = { sent: "New", installing: "Degraded", waiting: "Degraded", error: "Offline" };
+    var updateCell = function (a) {
+      if (a.kind !== "pi") return '<span class="muted small">Connector: updates with this Pi</span>';
+      if (a.push) {
+        return '<div class="push">' + glyph(pushIcon[a.push.state] || "New") + esc(a.push.text) + "</div>" +
+          '<div class="push-actions">' + (a.push.state === "error" && rel ? '<button type="button" class="btn small" data-push="' + esc(a.agent_id) + '">Try again</button>' : "") +
+          '<button type="button" class="btn small" data-push-cancel="' + esc(a.agent_id) + '">Cancel</button></div>';
+      }
+      if (!a.version || !rel) return '<span class="muted">–</span>';
+      if (vcmp(a.version, rel.tag) >= 0) return glyph("Online") + "Up to date";
+      return '<button type="button" class="btn small" data-push="' + esc(a.agent_id) + '">Update to ' + esc(rel.tag) + "</button>" +
+        (a.updater && a.updater.auto_install ? '<div class="muted small">Automatic updates are on: it also updates itself within a day.</div>' : "");
+    };
     $("adm-agents").innerHTML = '<div class="card-head"><h2>Field Pis and connectors</h2><span class="muted small">' + agents.length + "</span></div>" +
-      (agents.length ? '<table class="tbl"><thead><tr><th>Agent</th><th>Version</th><th>Last reading</th></tr></thead><tbody>' + agents.map(function (a) {
+      (agents.length ? (behindPis.length ? '<div class="adm-actions"><button type="button" class="btn primary" data-push-all="1">Update all field Pis to ' + esc(rel.tag) + " (" + behindPis.length + ")</button></div>" : "") +
+        '<table class="tbl"><thead><tr><th>Agent</th><th>Version</th><th>Last reading</th><th>Software update</th></tr></thead><tbody>' + agents.map(function (a) {
         var behind = a.version && latest && vcmp(a.version, latest) < 0;
         return "<tr><td>" + esc(a.agent_id) + '<div class="muted small">' + esc(a.site || "") + " · " + a.terminals + (a.terminals === 1 ? " dish" : " dishes") + "</div></td>" +
           '<td class="ver">' + (a.version ? (behind ? glyph("Degraded") : "") + esc(a.version) : '<span class="muted">unknown</span>') + "</td>" +
-          "<td>" + esc(a.last_reading ? ago(a.last_reading) : "–") + "</td></tr>";
+          "<td>" + esc(a.last_reading ? ago(a.last_reading) : "–") + "</td><td>" + updateCell(a) + "</td></tr>";
       }).join("") + "</tbody></table>" +
-      '<p class="small muted">Field Pis update themselves when automatic updates are on there, or with <code>sudo starlink-update install</code> over SSH.</p>'
+      '<p class="small muted">' + (rel ? "“Update” asks a field Pi to install " + esc(rel.tag) + " the next time it reports in, usually within a minute. " : "Click Check for updates above to see the latest release. ") +
+        "Each Pi downloads the release from GitHub itself, so it needs internet access and, while the repository is private, its own GitHub token. " +
+        "It checks the download, and rolls back if its services don’t come back. Pis on v0.4.0 or older need one update over SSH (<code>sudo starlink-update install</code>) before they can be updated from here.</p>"
         : '<p class="muted">No agents have reported yet.</p>');
+  }
+  function pushUpdate(body) {
+    return fetch("ui/push-update", {
+      method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+    }).then(function (r) {
+      if (!r.ok) return r.text().then(function (t) { throw new Error(t.trim() || "The receiver answered " + r.status); });
+      return r.json();
+    }).then(function () { return loadAdmin(); });
   }
   document.addEventListener("click", function (ev) {
     var b = ev.target.closest("button[data-adm]");
@@ -1158,6 +1183,21 @@
       adminPost({ action: "token", token: v }).catch(fail);
     } else if (b.dataset.adm === "token-clear") {
       if (window.confirm("Remove the GitHub token from this Pi? It won’t see new releases until you add one again.")) adminPost({ action: "token", token: "" }).catch(fail);
+    }
+  });
+  document.addEventListener("click", function (ev) {
+    var b = ev.target.closest("button[data-push],button[data-push-all],button[data-push-cancel]");
+    if (!b) return;
+    var rel = admin.data && admin.data.update && admin.data.update.latest;
+    var fail = function (e) { window.alert("Not sent: " + (e.message || e)); loadAdmin(); };
+    var note = "\n\nIt installs the next time it reports in, usually within a minute. Its agent restarts for under a minute. If it doesn’t come back healthy, the previous version is restored.";
+    if (b.dataset.pushCancel) {
+      pushUpdate({ agents: [b.dataset.pushCancel], cancel: true }).catch(fail);
+    } else if (b.dataset.pushAll) {
+      if (rel && window.confirm("Update every field Pi that’s behind to " + rel.tag + "?" + note)) pushUpdate({ agents: "all" }).catch(fail);
+    } else if (rel && window.confirm("Update " + b.dataset.push + " to " + rel.tag + "?" + note)) {
+      b.disabled = true;
+      pushUpdate({ agents: [b.dataset.push] }).catch(fail);
     }
   });
   document.addEventListener("change", function (ev) {
