@@ -26,6 +26,10 @@ With --dashboard-password-file, it also serves a web dashboard for people:
                                or {"terminal_id", "clear": true} to remove the pin
     POST /ui/custodian         who looks after a terminal: {"terminal_id", "name", "phone", "email",
                                "notes"} (all blank removes it)
+    POST /ui/notify            email notifications: {"action": "settings", "settings": {...}},
+                               {"action": "password", "password"} or {"action": "test"}
+    POST /ui/terminal-settings {"terminal_id", "deployment": "always"|"incident", "notify_custodian",
+                               "notify_muted"}
     POST /ui/push-update       update field Pis remotely: {"agents": [agent_id, ...] or "all"},
                                or {"agents": [...], "cancel": true}
 These take a browser sign-in (HTTP Basic, user "admin") with the dashboard
@@ -63,6 +67,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import starlink_notify  # noqa: E402  (next to this file)
+
 log = logging.getLogger("starlink-receiver")
 
 # Thresholds for "Degraded". Tune to your fleet.
@@ -82,7 +89,7 @@ def _read_version() -> str:
                 return f.read().strip()
         except OSError:
             pass
-    return "0.5.0"
+    return "0.6.0"
 
 
 RECEIVER_VERSION = _read_version()
@@ -102,12 +109,15 @@ TERMINAL_COLUMNS = ["terminal_id", "name", "site", "region", "lat", "lon", "hard
                     "data_used_gb", "data_allowance_gb", "software_version", "update_state",
                     "hours_since_reboot", "alerts", "last_seen",
                     # added after the prototype's columns, so they stay first and in order
-                    "needs_attention", "custodian_name", "custodian_phone", "custodian_email", "custodian_notes"]
+                    "needs_attention", "custodian_name", "custodian_phone", "custodian_email", "custodian_notes",
+                    "deployment"]
 
-# "Needs attention": a firmware this many days older than the fleet's newest is behind,
-# and one unchanged this long is stale.
-FIRMWARE_BEHIND_DAYS = 14
+# "Needs attention": firmware this many days older than the fleet's newest is a warning, then
+# critical (both can be changed on the Admin page), and firmware unchanged this long is stale.
+FIRMWARE_WARN_DAYS = starlink_notify.DEFAULTS["firmware_warn_days"]
+FIRMWARE_CRIT_DAYS = starlink_notify.DEFAULTS["firmware_crit_days"]
 FIRMWARE_STALE_DAYS = 30
+DEPLOYMENTS = {"always": "Always on", "incident": "Incident only (offline is normal)"}
 CUSTODIAN_FIELDS = {"name": 100, "phone": 40, "email": 120, "notes": 500}  # field -> max length
 
 SCHEMA = """
@@ -128,6 +138,12 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS agents (
   agent_id TEXT PRIMARY KEY, remote INTEGER, updater TEXT, checkin_ts TEXT,
   want_tag TEXT, want_id TEXT, want_ts TEXT, want_failed INTEGER);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS notices (
+  id INTEGER PRIMARY KEY, subject TEXT NOT NULL, grp TEXT NOT NULL, kind TEXT, level TEXT, text TEXT,
+  opened_ts TEXT, admin_ts TEXT, admin_n INTEGER DEFAULT 0, cust_ts TEXT, cust_n INTEGER DEFAULT 0, closed_ts TEXT);
+CREATE INDEX IF NOT EXISTS notices_open ON notices(closed_ts);
+CREATE TABLE IF NOT EXISTS notify_log (ts TEXT, role TEXT, recipients TEXT, subject TEXT, ok INTEGER, error TEXT);
 CREATE INDEX IF NOT EXISTS readings_ts ON readings(ts);
 CREATE INDEX IF NOT EXISTS outages_open ON outages(terminal_id, end);
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
@@ -141,7 +157,9 @@ NEW_TERMINAL_COLUMNS = [("loc_source", "TEXT"), ("loc_ts", "TEXT"), ("pin_lat", 
                         ("fw_since", "TEXT"), ("fw_floor", "INTEGER"), ("seen_latency_ms", "REAL"),
                         ("seen_downlink_mbps", "REAL"), ("seen_uplink_mbps", "REAL"), ("seen_obstruction_pct", "REAL"),
                         ("cust_name", "TEXT"), ("cust_phone", "TEXT"), ("cust_email", "TEXT"), ("cust_notes", "TEXT"),
-                        ("cust_ts", "TEXT")]
+                        ("cust_ts", "TEXT"),
+                        # v0.6: incident-only terminals (offline is normal) and per-terminal email choices
+                        ("deployment", "TEXT"), ("notify_muted", "INTEGER"), ("notify_cust", "INTEGER")]
 # Where a reported position came from (the reading's "loc_source"); a map pin is "map".
 LOCATION_SOURCES = {"dish": "Dish GPS", "gps": "GPS on the Pi", "router": "Router GPS",
                     "fixed": "Fixed in settings", "map": "Pinned on the map"}
@@ -223,6 +241,9 @@ class Store:
             " fw_floor = NOT EXISTS (SELECT 1 FROM events e WHERE e.terminal_id=terminals.terminal_id"
             " AND e.kind='Firmware updated') WHERE fw_since IS NULL AND software_version IS NOT NULL")
         self.lock = threading.Lock()
+        saved = self.db.execute("SELECT value FROM settings WHERE key='notify'").fetchone()
+        saved = json.loads(saved[0]) if saved else {}
+        self.fw_days = (saved.get("firmware_warn_days", FIRMWARE_WARN_DAYS), saved.get("firmware_crit_days", FIRMWARE_CRIT_DAYS))
 
     # ------------------------------------------------------------ ingest
     def ingest(self, agent: dict, readings: list[dict]) -> int:
@@ -354,6 +375,18 @@ class Store:
                             "WHERE terminal_id=?", (*vals, ts if any(vals) else None, tid))
             self._event(ts, tid, "Custodian updated" if any(vals) else "Custodian removed",
                         cust.get("name") or ("Contact details saved" if any(vals) else ""), "info")
+        return True
+
+    def set_terminal_settings(self, tid: str, deployment: str, notify_custodian: bool, muted: bool) -> bool:
+        """Incident-only or always on, and which emails this terminal sends."""
+        with self.lock:
+            if not self.db.execute("SELECT 1 FROM terminals WHERE terminal_id=?", (tid,)).fetchone():
+                return False
+            self.db.execute("UPDATE terminals SET deployment=?, notify_cust=?, notify_muted=? WHERE terminal_id=?",
+                            (deployment, int(notify_custodian), int(muted), tid))
+            self._event(iso(now_utc()), tid, "Notification settings changed",
+                        f"{DEPLOYMENTS[deployment]}; custodian emails {'on' if notify_custodian else 'off'}"
+                        f"{'; all emails muted' if muted else ''}", "info")
         return True
 
     # ------------------------------------------------------------ remote software updates
@@ -540,8 +573,11 @@ class Store:
 
         off = t["status"] == "Offline"
         seen = t["last_seen_ts"] or t["last_reading_ts"]
-        if off:
-            add("offline", "critical", 100, f"Offline {span_text((now - parse(seen)).total_seconds())}" if seen else "Offline")
+        span = f" {span_text((now - parse(seen)).total_seconds())}" if seen else ""
+        if off and t["deployment"] == "incident":   # kept for incidents: being off is normal
+            add("standby", "info", 0, f"Incident-only, offline{span}")
+        elif off:
+            add("offline", "critical", 100, f"Offline{span}")
         elif t["status"] == "Degraded":
             add("degraded", "warning", 40, "Degraded")
         if t["update_state"] == "Update failed":
@@ -550,8 +586,11 @@ class Store:
             add("reboot", "warning", 50, "Reboot needed to finish a firmware update")
         fw, newest = t["software_version"], ref.get("firmware_newest")
         a, b = firmware_date(fw), firmware_date(newest)
-        if a and b and (b - a).days >= FIRMWARE_BEHIND_DAYS:
-            add("firmware_behind", "warning", 60, f"Firmware {(b - a).days} days behind the fleet's newest")
+        warn_days, crit_days = self.fw_days
+        if a and b and (b - a).days >= crit_days:
+            add("firmware_behind", "critical", 90, f"Firmware {(b - a).days} days out of date")
+        elif a and b and (b - a).days >= warn_days:
+            add("firmware_behind", "warning", 60, f"Firmware {(b - a).days} days out of date")
         elif fw and t["fw_since"]:
             days = (now - parse(t["fw_since"])).days
             if days >= FIRMWARE_STALE_DAYS:
@@ -573,6 +612,10 @@ class Store:
             a = max(parse(o["start"]), start)
             b = parse(o["end"]) if o["end"] else end
             down[o["terminal_id"]] = down.get(o["terminal_id"], 0) + max(0, (b - a).total_seconds())
+        notices = {}
+        for n in self.db.execute("SELECT subject, kind, level, text, opened_ts, admin_ts, admin_n, cust_ts, cust_n "
+                                 "FROM notices WHERE closed_ts IS NULL"):
+            notices.setdefault(n["subject"], []).append(dict(n))
         out = []
         for t in self.db.execute("SELECT * FROM terminals ORDER BY site, name"):
             att = self.attention(t, ref, end)
@@ -606,6 +649,8 @@ class Store:
                 "custodian_name": t["cust_name"] or "", "custodian_phone": t["cust_phone"] or "",
                 "custodian_email": t["cust_email"] or "", "custodian_notes": t["cust_notes"] or "",
                 "custodian_time": t["cust_ts"] or "",
+                "deployment": t["deployment"] or "always", "notify_custodian": t["notify_cust"] is None or bool(t["notify_cust"]),
+                "notify_muted": bool(t["notify_muted"]), "notices": notices.get(t["terminal_id"], []),
             })
         return out
 
@@ -673,7 +718,8 @@ class Store:
     def dashboard(self, software_latest: str | None = None) -> dict:
         return {"generated": iso(now_utc()), "fleet": self.fleet_reference(software_latest), "thresholds": {
                     "latency_ms": DEGRADED_LATENCY_MS, "obstruction_pct": DEGRADED_OBSTRUCTION * 100,
-                    "drop_pct": DEGRADED_DROP_RATE * 100, "stale_intervals": STALE_AFTER_INTERVALS},
+                    "drop_pct": DEGRADED_DROP_RATE * 100, "stale_intervals": STALE_AFTER_INTERVALS,
+                    "firmware_warn_days": self.fw_days[0], "firmware_crit_days": self.fw_days[1]},
                 "terminals": [_nulls(r) for r in self.terminal_rows(software_latest)],
                 "hourly": [_nulls(r) for r in self.hourly_rows()],
                 "outages": [_nulls(r) for r in self.outage_rows()],
@@ -885,7 +931,8 @@ def system_info() -> dict:
     return info
 
 
-def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = None, admin: Admin | None = None):
+def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = None, admin: Admin | None = None,
+                 notifier: "starlink_notify.Notifier | None" = None):
     class Handler(BaseHTTPRequestHandler):
         server_version = f"starlink-receiver/{RECEIVER_VERSION}"
 
@@ -961,8 +1008,8 @@ def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = N
             if path == "/ui/admin.json" and admin is not None:
                 with store.lock:
                     agents = store.agent_rows()
-                body = json.dumps({"update": admin.status(), "system": system_info(), "agents": agents},
-                                  separators=(",", ":"))
+                body = json.dumps({"update": admin.status(), "system": system_info(), "agents": agents,
+                                   "notify": notifier.status() if notifier is not None else None}, separators=(",", ":"))
                 return self._send(200, body, "application/json")
             if path == "/ui/series.json":
                 q = parse_qs(url.query)
@@ -1112,9 +1159,65 @@ def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = N
             log.info("push-update %s to %s from %s", ", ".join(asked) or "(none)", tag, self.client_address[0])
             self._send(200, json.dumps({"tag": tag, "asked": asked}) + "\n", "application/json")
 
+        def _person_json(self):
+            """Signed in, same origin, a JSON object: the body, or None (an answer was sent)."""
+            if dashboard is None:
+                self._send(404, "not found\n")
+                return None
+            if not self._person_ok():
+                return None
+            if not self._same_origin():
+                self._send(403, "forbidden\n")
+                return None
+            body = self._read_json()
+            if body is not None and not isinstance(body, dict):
+                self._send(400, "expected an object\n")
+                return None
+            return body
+
+        def _post_notify(self):
+            if notifier is None:
+                return self._send(404, "not found\n")
+            body = self._person_json()
+            if body is None:
+                return
+            action = body.get("action")
+            if action == "settings":
+                err = notifier.save_settings(body.get("settings"))
+            elif action == "password":
+                err = notifier.set_password(body.get("password", ""))
+            elif action == "test":
+                err = notifier.send_test()
+                if err:
+                    return self._send(502, f"The test email wasn't sent. {err}\n")
+            else:
+                err = "unknown action"
+            if err:
+                return self._send(400, err + "\n")
+            log.info("notifications: %s from %s", action, self.client_address[0])
+            self._send(200, json.dumps({"ok": True, "notify": notifier.status()}) + "\n", "application/json")
+
+        def _post_terminal_settings(self):
+            body = self._person_json()
+            if body is None:
+                return
+            tid, dep = body.get("terminal_id"), body.get("deployment")
+            cust, muted = body.get("notify_custodian"), body.get("notify_muted")
+            if not isinstance(tid, str) or not tid:
+                return self._send(400, "terminal_id is required\n")
+            if dep not in DEPLOYMENTS or not isinstance(cust, bool) or not isinstance(muted, bool):
+                return self._send(400, 'deployment must be "always" or "incident"; notify_custodian and notify_muted true or false\n')
+            if not store.set_terminal_settings(tid, dep, cust, muted):
+                return self._send(404, "no such terminal\n")
+            self._send(200, json.dumps({"ok": True}) + "\n", "application/json")
+
         def do_POST(self):
             if self.path == "/ui/admin":
                 return self._post_admin()
+            if self.path == "/ui/notify":
+                return self._post_notify()
+            if self.path == "/ui/terminal-settings":
+                return self._post_terminal_settings()
             if self.path == "/ui/push-update":
                 return self._post_push_update()
             if self.path == "/ui/location":
@@ -1177,6 +1280,9 @@ def main():
         else:
             log.warning("dashboard off: %s not found", a.dashboard_password_file)
 
+    state_dir = os.path.dirname(os.path.abspath(a.db))
+    notifier = starlink_notify.Notifier(store, os.path.join(state_dir, "smtp-password"))
+
     def housekeeping():
         n = 0
         while True:
@@ -1186,12 +1292,14 @@ def main():
                 n += 1
                 if n % 120 == 0:
                     store.prune()
+                if n % 4 == 0:   # emails: every 2 minutes
+                    notifier.tick()
             except Exception:
                 log.exception("housekeeping failed")
 
     threading.Thread(target=housekeeping, daemon=True).start()
-    admin = Admin(os.path.join(os.path.dirname(os.path.abspath(a.db)), "update-request.json"), a.update_status)
-    srv = ThreadingHTTPServer((a.host, a.port), make_handler(store, tokens, dashboard, admin))
+    admin = Admin(os.path.join(state_dir, "update-request.json"), a.update_status)
+    srv = ThreadingHTTPServer((a.host, a.port), make_handler(store, tokens, dashboard, admin, notifier))
     log.info("listening on %s:%d, db=%s", a.host, a.port, a.db)
     srv.serve_forever()
 

@@ -232,6 +232,16 @@ answers, so pressing Enter keeps them.
   contact; **Message for custodian** writes a note to copy into a text or email.
 - **SITREP** (top of the page): a plain-text status report to copy into a
   briefing.
+- **Email notifications** (v0.6.0 and later): **Admin → Email notifications**.
+  Tick *Send email notifications*, put the admin emails one per line, and the
+  mail account to send from. For Gmail: server `smtp.gmail.com`, port 587,
+  STARTTLS, my Gmail address, and an *app password* (Google Account → Security →
+  2-Step Verification → App passwords; walk me through it, but I type it only
+  into the dashboard, never into this chat) → **Save password** → **Save** →
+  **Send test email**. Firmware 30 days out of date is a warning and 60 days is
+  critical; both email the admins and the custodian. In each terminal's details,
+  **Emails** sets *Always on* or *Incident only* (no offline emails) and custodian
+  reminders or mute.
 - It's plain HTTP: fine at home; for remote access use Tailscale, never open
   port 8080 to the internet.
 

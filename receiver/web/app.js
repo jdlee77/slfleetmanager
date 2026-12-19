@@ -311,6 +311,7 @@
       '<div class="chart-block"><div class="chart-title"><h3>Status</h3></div><div class="chart" id="c-st"></div>' +
       '<div class="legend">' + legendStatus() + "</div></div>" +
       '<dl class="info-list"><dt>Custodian</dt><dd>' + custodianHtml(x) + "</dd>" +
+      "<dt>Emails</dt><dd>" + notifyHtml(x) + "</dd>" +
       "<dt>Firmware</dt><dd>" + firmwareHtml(x, newest) + "</dd>" +
       "<dt>Pi software</dt><dd>" + esc(x.agent_version || "–") +
       (fleet.software_latest && x.attention && x.attention.some(function (a) { return a.key === "software_behind"; })
@@ -331,6 +332,40 @@
     else if (newest) h += '<div class="small muted">The newest in the fleet.</div>';
     return h;
   }
+
+  // ------------------------------------------------------------ per-terminal email choices
+  var KIND_TEXT = { firmware_warning: "Firmware warning", firmware_critical: "Firmware critical", update_failed: "Update failed",
+    offline: "Offline", pi_update_failed: "Pi update failed" };
+  function notifyHtml(x) {
+    var sel = function (v, label) { return '<option value="' + v + '"' + (x.deployment === v ? " selected" : "") + ">" + label + "</option>"; };
+    var h = '<select id="t-deploy" class="search sel" aria-label="How this terminal is used">' +
+      sel("always", "Always on: offline is a problem") + sel("incident", "Incident only: offline is normal") + "</select>" +
+      '<label class="check small"><input type="checkbox" id="t-notify-cust"' + (x.notify_custodian ? " checked" : "") + (x.notify_muted ? " disabled" : "") +
+        "> Email reminders to the custodian</label>" +
+      '<label class="check small"><input type="checkbox" id="t-muted"' + (x.notify_muted ? " checked" : "") + "> Mute all emails for this terminal</label>";
+    (x.notices || []).forEach(function (n) {
+      var parts = [];
+      if (n.admin_ts) parts.push("admins emailed " + ago(n.admin_ts) + (n.admin_n > 1 ? " (" + n.admin_n + "×)" : ""));
+      if (n.cust_ts) parts.push("custodian emailed " + ago(n.cust_ts) + (n.cust_n > 1 ? " (" + n.cust_n + "×)" : ""));
+      h += '<div class="small muted">' + esc(n.text) + ": " + esc(parts.length ? parts.join(", ") : "no email sent") + "</div>";
+    });
+    return h;
+  }
+  function saveTerminalSettings() {
+    var x = byId(state.selected);
+    if (!x) return;
+    fetch("ui/terminal-settings", {
+      method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ terminal_id: x.terminal_id, deployment: $("t-deploy").value,
+        notify_custodian: $("t-notify-cust").checked, notify_muted: $("t-muted").checked })
+    }).then(function (r) {
+      if (!r.ok) return r.text().then(function (m) { throw new Error(m.trim() || "The receiver answered " + r.status); });
+      return load();
+    }).catch(function (e) { window.alert("Not saved: " + (e.message || e)); load(); });
+  }
+  document.addEventListener("change", function (ev) {
+    if (ev.target.id === "t-deploy" || ev.target.id === "t-notify-cust" || ev.target.id === "t-muted") saveTerminalSettings();
+  });
 
   // ------------------------------------------------------------ custodian
   var CUST = [["name", "Name", "text", 100], ["phone", "Phone", "tel", 40], ["email", "Email", "email", 120]];
@@ -356,7 +391,7 @@
       : '<span class="muted">None on file.</span>';
     if (x.custodian_notes) h += '<div class="small muted cust-notes">' + esc(x.custodian_notes) + "</div>";
     return h + '<div class="loc-actions"><button type="button" class="btn small-btn" data-act="edit-cust">' + (has || x.custodian_notes ? "Edit" : "Add custodian") + "</button>" +
-      ((x.attention || []).some(function (a) { return a.key !== "no_custodian" && a.key !== "no_location"; })
+      ((x.attention || []).some(function (a) { return a.level !== "info"; })
         ? '<button type="button" class="btn small-btn" data-act="msg-cust">Message for custodian</button>' : "") + "</div>";
   }
   function editCustodian() {
@@ -1013,7 +1048,7 @@
   }
 
   // ------------------------------------------------------------ admin page
-  var admin = { data: null, timer: null, failing: false, tokenMsg: "" };
+  var admin = { data: null, timer: null, failing: false, tokenMsg: "", notifyDirty: false, notifyMsg: "" };
   var BUSY = { checking: 1, installing: 1 };
   function vkey(v) { return (String(v || "").match(/\d+/g) || []).map(Number); }
   function vcmp(a, b) {
@@ -1078,6 +1113,7 @@
       $("adm-software").innerHTML = '<p class="muted">' + (admin.failing ? esc(admin.failing) : "Loading…") + "</p>";
       return;
     }
+    renderNotify();
     var u = d.update || {}, rel = u.latest || null, busy = adminBusy();
     var focused = document.activeElement && document.activeElement.id === "gh-token";
     var banner = admin.failing
@@ -1157,6 +1193,142 @@
         "It checks the download, and rolls back if its services don’t come back. Pis on v0.4.0 or older need one update over SSH (<code>sudo starlink-update install</code>) before they can be updated from here.</p>"
         : '<p class="muted">No agents have reported yet.</p>');
   }
+  // ------------------------------------------------------------ admin: email notifications
+  function renderNotify() {
+    var card = $("adm-notify"), n = admin.data && admin.data.notify;
+    card.hidden = !n;
+    if (!n) return;
+    if (!$("ntf-form")) {
+      card.innerHTML = '<div class="card-head"><h2>Email notifications</h2><span id="ntf-pill"></span></div>' +
+        '<p class="small muted">Emails the admins, and each terminal’s custodian, when a terminal needs attention: once when a problem starts or gets worse, ' +
+        "a reminder while it lasts, and when it clears. Choose per terminal in its details (Emails): incident-only terminals never email for being offline.</p>" +
+        '<div id="ntf-form"></div><div id="ntf-log"></div>';
+    }
+    var s = n.settings;
+    $("ntf-pill").innerHTML = '<span class="pill">' + (s.enabled && !n.problem ? glyph("Online") + "On" : glyph("Offline") + (s.enabled ? "Not ready" : "Off")) + "</span>";
+    var ae = document.activeElement, inForm = ae && $("ntf-form").contains(ae);
+    if (!admin.notifyDirty && !inForm) {
+      var chk = function (id, on, label) { return '<label class="check"><input type="checkbox" id="' + id + '"' + (on ? " checked" : "") + "> " + label + "</label>"; };
+      var numIn = function (id, v, min, max, label) {
+        return '<input id="' + id + '" class="search num-in" type="number" min="' + min + '" max="' + max + '" value="' + esc(v) + '" aria-label="' + esc(label) + '">';
+      };
+      var txt = function (id, v, label, type, ph) {
+        return '<label for="' + id + '" class="small muted">' + label + '</label><input id="' + id + '" class="search" type="' + (type || "text") +
+          '" autocomplete="off" spellcheck="false" value="' + esc(v || "") + '"' + (ph ? ' placeholder="' + esc(ph) + '"' : "") + ">";
+      };
+      var opt = function (v, label) { return '<option value="' + v + '"' + (s.smtp_security === v ? " selected" : "") + ">" + label + "</option>"; };
+      $("ntf-form").innerHTML =
+        chk("ntf-enabled", s.enabled, "<strong>Send email notifications</strong>") +
+        (n.problem ? '<p class="small loc-msg">' + glyph("Degraded") + esc(n.problem) + "</p>" : "") +
+        '<div class="ntf-cols"><div>' +
+        '<h3 class="adm-h">Who gets them</h3>' +
+        '<label for="ntf-admins" class="small muted">Admin emails, one per line</label>' +
+        '<textarea id="ntf-admins" class="search" rows="3" spellcheck="false">' + esc((s.admin_emails || []).join("\n")) + "</textarea>" +
+        '<p class="small muted">Custodians get emails at the address in each terminal’s custodian details. For texts, a phone’s email-to-text address ' +
+        "(for example 5551234567@vtext.com) can go here, but carriers can delay or drop those.</p>" +
+        '<h3 class="adm-h">Mail account to send from</h3>' +
+        txt("ntf-host", s.smtp_host, "Mail server", "text", "smtp.gmail.com") +
+        '<div class="ntf-row"><div><label for="ntf-port" class="small muted">Port</label>' + numIn("ntf-port", s.smtp_port, 1, 65535, "Port") + "</div>" +
+        '<div><label for="ntf-sec" class="small muted">Security</label><select id="ntf-sec" class="search sel">' +
+        opt("starttls", "STARTTLS (port 587)") + opt("ssl", "SSL/TLS (port 465)") + opt("none", "None (local relay only)") + "</select></div></div>" +
+        txt("ntf-user", s.smtp_user, "Sign-in (usually the email address)", "text", "fleet.alerts@gmail.com") +
+        txt("ntf-from", s.from_addr, "From address (blank: the sign-in)", "email") +
+        '<label for="ntf-pw" class="small muted">Password</label><div class="loc-row"><input id="ntf-pw" class="search" type="password" autocomplete="new-password" placeholder="' +
+          (n.password_set ? "A password is saved" : "App password") + '"><button type="button" class="btn" data-ntf="pw">Save password</button>' +
+          (n.password_set ? '<button type="button" class="btn" data-ntf="pw-clear">Remove</button>' : "") + "</div>" +
+        '<p class="small muted">Gmail: server smtp.gmail.com, port 587, STARTTLS, your Gmail address, and an <em>app password</em> ' +
+        "(Google Account → Security → 2-Step Verification → App passwords), not your normal password. The password is kept on this Pi, " +
+        "readable only by the dashboard service, and never shown again.</p>" +
+        txt("ntf-url", s.dashboard_url, "Dashboard address, for links in emails (optional)", "url", "http://192.168.1.46:8080/") +
+        "</div><div>" +
+        '<h3 class="adm-h">What to email</h3><table class="tbl ntf-rules"><thead><tr><th>Problem</th><th>Admins</th><th>Custodian</th></tr></thead><tbody>' +
+        Object.keys(n.kinds).map(function (k) {
+          var r = s.rules[k] || {};
+          return "<tr><td>" + esc(n.kinds[k]) + '</td><td><input type="checkbox" id="ntf-r-' + k + '-admin"' + (r.admin ? " checked" : "") + ' aria-label="Admins"></td>' +
+            '<td><input type="checkbox" id="ntf-r-' + k + '-custodian"' + (r.custodian ? " checked" : "") + (k === "pi_update_failed" ? " disabled" : "") + ' aria-label="Custodian"></td></tr>';
+        }).join("") + "</tbody></table>" +
+        '<h3 class="adm-h">When</h3><div class="ntf-when">' +
+        "<p>Firmware out of date: warning at " + numIn("ntf-warn", s.firmware_warn_days, 7, 365, "Warning days") + " days, critical at " +
+          numIn("ntf-crit", s.firmware_crit_days, 8, 730, "Critical days") + " days behind the fleet’s newest.</p>" +
+        "<p>Offline: email after " + numIn("ntf-off", s.offline_minutes, 10, 10080, "Offline minutes") + " minutes (always-on terminals only).</p>" +
+        "<p>Remind every " + numIn("ntf-rep", s.repeat_days, 0, 60, "Reminder days") + " days while a problem lasts (0: only once).</p>" +
+        "<p>Email custodians between " + numIn("ntf-cs", s.custodian_start, 0, 23, "From hour") + ":00 and " + numIn("ntf-ce", s.custodian_end, 1, 24, "To hour") +
+          ":00, this Pi’s time.</p>" +
+        chk("ntf-resolved", s.resolved, "Email the admins when a problem clears") +
+        '<label class="check"><input type="checkbox" id="ntf-sum"' + (s.daily_summary ? " checked" : "") + "> Daily summary at&nbsp;" +
+          numIn("ntf-sumh", s.summary_hour, 0, 23, "Summary hour") + ":00, when something needs attention</label>" +
+        "</div></div></div>" +
+        '<div class="adm-actions"><button type="button" class="btn primary" data-ntf="save">Save</button>' +
+        '<button type="button" class="btn" data-ntf="test">Send test email</button></div>' +
+        '<p class="small ' + (admin.notifyOk ? "ok-msg" : "loc-msg") + '" id="ntf-msg" role="status">' + esc(admin.notifyMsg || "") + "</p>";
+    }
+    var log = (n.log || []).slice(0, 10);
+    $("ntf-log").innerHTML = log.length ? '<details class="notes"><summary>Recent emails (' + n.open_notices + " problem" + (n.open_notices === 1 ? "" : "s") +
+      ' open)</summary><table class="tbl"><thead><tr><th>When</th><th>To</th><th>Subject</th></tr></thead><tbody>' + log.map(function (l) {
+        return "<tr><td>" + esc(ago(l.ts)) + "</td><td>" + esc(l.role) + '<div class="muted small">' + esc(l.recipients) + "</div></td><td>" +
+          (l.ok ? "" : glyph("Offline")) + esc(l.subject) + (l.ok ? "" : '<div class="small loc-msg">Not sent: ' + esc(l.error || "") + "</div>") + "</td></tr>";
+      }).join("") + "</tbody></table></details>" : "";
+  }
+  function notifySettings() {
+    var v = function (id) { return $(id).value; }, n = function (id) { return Number($(id).value); };
+    var rules = {};
+    Object.keys(admin.data.notify.kinds).forEach(function (k) {
+      rules[k] = { admin: $("ntf-r-" + k + "-admin").checked, custodian: $("ntf-r-" + k + "-custodian").checked };
+    });
+    return { enabled: $("ntf-enabled").checked, admin_emails: v("ntf-admins"), smtp_host: v("ntf-host").trim(), smtp_port: n("ntf-port"),
+      smtp_security: v("ntf-sec"), smtp_user: v("ntf-user").trim(), from_addr: v("ntf-from").trim(), dashboard_url: v("ntf-url").trim(),
+      rules: rules, resolved: $("ntf-resolved").checked, firmware_warn_days: n("ntf-warn"), firmware_crit_days: n("ntf-crit"),
+      offline_minutes: n("ntf-off"), repeat_days: n("ntf-rep"), daily_summary: $("ntf-sum").checked, summary_hour: n("ntf-sumh"),
+      custodian_start: n("ntf-cs"), custodian_end: n("ntf-ce") };
+  }
+  function notifyPost(body) {
+    return fetch("ui/notify", {
+      method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+    }).then(function (r) {
+      return r.text().then(function (t) {
+        if (!r.ok) throw new Error(t.trim() || "The receiver answered " + r.status);
+        return JSON.parse(t);
+      });
+    });
+  }
+  function notifyDone(msg) {
+    return function (d) {
+      admin.notifyDirty = false;
+      if (d && d.notify) admin.data.notify = d.notify;
+      admin.notifyMsg = typeof msg === "function" ? msg(admin.data.notify) : msg;
+      admin.notifyOk = true;
+      if (document.activeElement && $("ntf-form").contains(document.activeElement)) document.activeElement.blur();
+      renderNotify();
+    };
+  }
+  function notifyFail(e) {
+    admin.notifyMsg = "Not done: " + (e.message || e);
+    admin.notifyOk = false;
+    var m = $("ntf-msg");
+    if (m) { m.textContent = admin.notifyMsg; m.className = "small loc-msg"; }
+  }
+  document.addEventListener("input", function (ev) { if (ev.target.closest && ev.target.closest("#ntf-form") && ev.target.id !== "ntf-pw") admin.notifyDirty = true; });
+  document.addEventListener("change", function (ev) { if (ev.target.closest && ev.target.closest("#ntf-form") && ev.target.id !== "ntf-pw") admin.notifyDirty = true; });
+  document.addEventListener("click", function (ev) {
+    var b = ev.target.closest("button[data-ntf]");
+    if (!b) return;
+    var act = b.dataset.ntf, msg = $("ntf-msg");
+    if (act === "save") {
+      notifyPost({ action: "settings", settings: notifySettings() }).then(notifyDone("Saved.")).catch(notifyFail);
+    } else if (act === "test") {
+      if (msg) { msg.textContent = "Sending…"; msg.className = "small ok-msg"; }
+      var first = admin.notifyDirty ? notifyPost({ action: "settings", settings: notifySettings() }) : Promise.resolve(null);
+      first.then(function () { return notifyPost({ action: "test" }); })
+        .then(notifyDone(function (n) { return "Test email sent to " + n.settings.admin_emails.join(", ") + ". Check the inbox, and the spam folder."; }))
+        .then(loadAdmin).catch(function (e) { notifyFail(e); loadAdmin(); });
+    } else if (act === "pw" || act === "pw-clear") {
+      var pw = act === "pw" ? $("ntf-pw").value : "";
+      if (act === "pw" && !pw) { notifyFail("type the password first"); return; }
+      if (act === "pw-clear" && !window.confirm("Remove the mail password from this Pi? Emails stop until you add one again.")) return;
+      notifyPost({ action: "password", password: pw }).then(notifyDone(pw ? "Password saved." : "Password removed.")).catch(notifyFail);
+    }
+  });
+
   function pushUpdate(body) {
     return fetch("ui/push-update", {
       method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
