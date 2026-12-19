@@ -23,6 +23,8 @@ With --dashboard-password-file, it also serves a web dashboard for people:
                                {"action": "settings", "auto_install"} or {"action": "token", "token"}
     POST /ui/location          pin a terminal on the map: {"terminal_id", "lat", "lon"},
                                or {"terminal_id", "clear": true} to remove the pin
+    POST /ui/custodian         who looks after a terminal: {"terminal_id", "name", "phone", "email",
+                               "notes"} (all blank removes it)
 These take a browser sign-in (HTTP Basic, user "admin") with the dashboard
 password, or the agent Bearer token. Create the password file with:
     starlink_receiver.py hash-password > dashboard.pw   (reads the password from stdin)
@@ -77,7 +79,7 @@ def _read_version() -> str:
                 return f.read().strip()
         except OSError:
             pass
-    return "0.3.1"
+    return "0.4.0"
 
 
 RECEIVER_VERSION = _read_version()
@@ -95,7 +97,15 @@ CAUSES = {
 TERMINAL_COLUMNS = ["terminal_id", "name", "site", "region", "lat", "lon", "hardware", "plan", "status",
                     "latency_ms", "downlink_mbps", "uplink_mbps", "obstruction_pct", "uptime_24h_pct",
                     "data_used_gb", "data_allowance_gb", "software_version", "update_state",
-                    "hours_since_reboot", "alerts", "last_seen"]
+                    "hours_since_reboot", "alerts", "last_seen",
+                    # added after the prototype's columns, so they stay first and in order
+                    "needs_attention", "custodian_name", "custodian_phone", "custodian_email", "custodian_notes"]
+
+# "Needs attention": a firmware this many days older than the fleet's newest is behind,
+# and one unchanged this long is stale.
+FIRMWARE_BEHIND_DAYS = 14
+FIRMWARE_STALE_DAYS = 30
+CUSTODIAN_FIELDS = {"name": 100, "phone": 40, "email": 120, "notes": 500}  # field -> max length
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS readings (
@@ -119,10 +129,39 @@ CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 
 
 NEW_TERMINAL_COLUMNS = [("loc_source", "TEXT"), ("loc_ts", "TEXT"), ("pin_lat", "REAL"),
-                        ("pin_lon", "REAL"), ("pin_ts", "TEXT"), ("agent_version", "TEXT")]
+                        ("pin_lon", "REAL"), ("pin_ts", "TEXT"), ("agent_version", "TEXT"),
+                        # v0.4: when the current firmware was first seen (fw_floor=1: it was already
+                        # installed then), the last reading the dish answered, and its custodian
+                        ("fw_since", "TEXT"), ("fw_floor", "INTEGER"), ("seen_latency_ms", "REAL"),
+                        ("seen_downlink_mbps", "REAL"), ("seen_uplink_mbps", "REAL"), ("seen_obstruction_pct", "REAL"),
+                        ("cust_name", "TEXT"), ("cust_phone", "TEXT"), ("cust_email", "TEXT"), ("cust_notes", "TEXT"),
+                        ("cust_ts", "TEXT")]
 # Where a reported position came from (the reading's "loc_source"); a map pin is "map".
 LOCATION_SOURCES = {"dish": "Dish GPS", "gps": "GPS on the Pi", "router": "Router GPS",
                     "fixed": "Fixed in settings", "map": "Pinned on the map"}
+
+
+def vkey(v) -> tuple:
+    """Sort key for version strings: 0.3.1, v0.4.0, incontrol-0.3.1, 2026.12.09.mr53120."""
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or "")))
+
+
+def firmware_date(v) -> dt.date | None:
+    """Starlink firmware is named by build date, like 2026.12.09.mr53120. Older hash names have none."""
+    m = re.match(r"(\d{4})\.(\d{1,2})\.(\d{1,2})\b", str(v or ""))
+    try:
+        return dt.date(int(m[1]), int(m[2]), int(m[3])) if m else None
+    except ValueError:
+        return None
+
+
+def span_text(seconds: float) -> str:
+    m = max(0, int(seconds // 60))
+    if m < 60:
+        return f"{m} min"
+    if m < 48 * 60:
+        return f"{m // 60} h"
+    return f"{m // 1440} days"
 
 
 def valid_position(lat, lon) -> bool:
@@ -170,6 +209,13 @@ class Store:
         for col, kind in NEW_TERMINAL_COLUMNS:  # databases made by older versions
             if col not in have:
                 self.db.execute(f"ALTER TABLE terminals ADD COLUMN {col} {kind}")
+        # firmware dates for databases made before v0.4: the last update event, else the first reading
+        self.db.execute(
+            "UPDATE terminals SET fw_since = COALESCE("
+            " (SELECT MAX(ts) FROM events e WHERE e.terminal_id=terminals.terminal_id AND e.kind='Firmware updated'),"
+            " (SELECT MIN(ts) FROM readings r WHERE r.terminal_id=terminals.terminal_id), last_seen_ts),"
+            " fw_floor = NOT EXISTS (SELECT 1 FROM events e WHERE e.terminal_id=terminals.terminal_id"
+            " AND e.kind='Firmware updated') WHERE fw_since IS NULL AND software_version IS NOT NULL")
         self.lock = threading.Lock()
 
     # ------------------------------------------------------------ ingest
@@ -254,7 +300,12 @@ class Store:
         }
         if r.get("reachable"):
             fields.update(last_seen_ts=ts, hardware=r.get("hardware_version"), software_version=r.get("software_version"),
-                          update_state=upd, alerts="; ".join(sorted(new_alerts)), uptime_s=r.get("uptime_s"))
+                          update_state=upd, alerts="; ".join(sorted(new_alerts)), uptime_s=r.get("uptime_s"),
+                          seen_latency_ms=r.get("latency_ms"), seen_downlink_mbps=down, seen_uplink_mbps=up,
+                          seen_obstruction_pct=obs)
+            if r.get("software_version") and r["software_version"] != prev["software_version"]:
+                # first seen now; for a new terminal it was already installed (fw_floor)
+                fields.update(fw_since=ts, fw_floor=0 if prev["software_version"] else 1)
         if valid_position(r.get("lat"), r.get("lon")):
             src = r.get("loc_source") if r.get("loc_source") in LOCATION_SOURCES else "dish"
             fields.update(lat=r["lat"], lon=r["lon"], loc_source=src, loc_ts=ts)
@@ -284,6 +335,19 @@ class Store:
                 self._event(ts, tid, "Location pin removed", "Back to the reported position, if any", "info")
             else:
                 self._event(ts, tid, "Location pinned", f"Set on the map at {lat:.5f}, {lon:.5f}", "info")
+        return True
+
+    def set_custodian(self, tid: str, cust: dict) -> bool:
+        """Save who looks after a terminal on site (all fields blank removes it)."""
+        with self.lock:
+            if not self.db.execute("SELECT 1 FROM terminals WHERE terminal_id=?", (tid,)).fetchone():
+                return False
+            ts = iso(now_utc())
+            vals = [cust.get(k) or None for k in CUSTODIAN_FIELDS]
+            self.db.execute("UPDATE terminals SET cust_name=?, cust_phone=?, cust_email=?, cust_notes=?, cust_ts=? "
+                            "WHERE terminal_id=?", (*vals, ts if any(vals) else None, tid))
+            self._event(ts, tid, "Custodian updated" if any(vals) else "Custodian removed",
+                        cust.get("name") or ("Contact details saved" if any(vals) else ""), "info")
         return True
 
     def agent_rows(self) -> list[dict]:
@@ -341,8 +405,51 @@ class Store:
     def events_csv(self) -> str:
         return _csv(EVENT_COLUMNS, self.event_rows())
 
-    def terminal_rows(self) -> list[dict]:
+    def fleet_reference(self, software_latest: str | None = None) -> dict:
+        """What "current" means for this fleet: the newest firmware any dish runs, and the newest
+        agent software (this receiver's version, or a newer release the updater has seen)."""
+        fws = [r[0] for r in self.db.execute("SELECT DISTINCT software_version FROM terminals WHERE software_version IS NOT NULL")
+               if firmware_date(r[0])]
+        sw = max([v for v in (RECEIVER_VERSION, software_latest) if v], key=vkey, default=None)
+        return {"firmware_newest": max(fws, key=vkey) if fws else None, "software_latest": (sw or "").lstrip("v") or None}
+
+    def attention(self, t, ref: dict, now: dt.datetime) -> list[dict]:
+        """Why a terminal needs someone to look at it, most urgent first. Each: key, level, text, weight."""
+        out = []
+
+        def add(key, level, weight, text):
+            out.append({"key": key, "level": level, "weight": weight, "text": text})
+
+        off = t["status"] == "Offline"
+        seen = t["last_seen_ts"] or t["last_reading_ts"]
+        if off:
+            add("offline", "critical", 100, f"Offline {span_text((now - parse(seen)).total_seconds())}" if seen else "Offline")
+        elif t["status"] == "Degraded":
+            add("degraded", "warning", 40, "Degraded")
+        if t["update_state"] == "Update failed":
+            add("update_failed", "critical", 80, "Firmware update failed")
+        elif t["update_state"] == "Reboot required":
+            add("reboot", "warning", 50, "Reboot needed to finish a firmware update")
+        fw, newest = t["software_version"], ref.get("firmware_newest")
+        a, b = firmware_date(fw), firmware_date(newest)
+        if a and b and (b - a).days >= FIRMWARE_BEHIND_DAYS:
+            add("firmware_behind", "warning", 60, f"Firmware {(b - a).days} days behind the fleet's newest")
+        elif fw and t["fw_since"]:
+            days = (now - parse(t["fw_since"])).days
+            if days >= FIRMWARE_STALE_DAYS:
+                add("firmware_stale", "warning", 30, f"No firmware update in {'over ' if t['fw_floor'] else ''}{days} days")
+        av, latest = t["agent_version"], ref.get("software_latest")
+        if av and latest and not av.startswith("incontrol") and vkey(av) < vkey(latest):
+            add("software_behind", "info", 20, f"Pi software {av}, latest {latest}")
+        if t["pin_lat"] is None and t["lat"] is None:
+            add("no_location", "info", 10, "No map position")
+        if out and not (t["cust_name"] or t["cust_phone"] or t["cust_email"]):
+            add("no_custodian", "info", 5, "No custodian on file")
+        return sorted(out, key=lambda x: -x["weight"])
+
+    def terminal_rows(self, software_latest: str | None = None) -> list[dict]:
         start, end = self._window()
+        ref = self.fleet_reference(software_latest)
         down = {}
         for o in self._outage_rows():
             a = max(parse(o["start"]), start)
@@ -350,6 +457,7 @@ class Store:
             down[o["terminal_id"]] = down.get(o["terminal_id"], 0) + max(0, (b - a).total_seconds())
         out = []
         for t in self.db.execute("SELECT * FROM terminals ORDER BY site, name"):
+            att = self.attention(t, ref, end)
             off = t["status"] == "Offline"
             pinned = t["pin_lat"] is not None
             lat, lon = (t["pin_lat"], t["pin_lon"]) if pinned else (t["lat"], t["lon"])
@@ -370,6 +478,16 @@ class Store:
                 "location_source": src, "location_time": (t["pin_ts"] if pinned else t["loc_ts"]) or "",
                 "reported_lat": _r(t["lat"], 4), "reported_lon": _r(t["lon"], 4),
                 "reported_source": (t["loc_source"] or "dish") if t["lat"] is not None else "",
+                "attention": att, "attention_score": sum(a["weight"] for a in att),
+                "needs_attention": "; ".join(a["text"] for a in att),
+                "firmware_since": t["fw_since"] or "", "firmware_since_floor": bool(t["fw_floor"]),
+                "agent_version": t["agent_version"] or "",
+                "seen_latency_ms": _r(t["seen_latency_ms"], 0), "seen_downlink_mbps": _r(t["seen_downlink_mbps"], 1),
+                "seen_uplink_mbps": _r(t["seen_uplink_mbps"], 1), "seen_obstruction_pct": _r(t["seen_obstruction_pct"], 1),
+                "seen_alerts": t["alerts"] or "", "seen_update_state": t["update_state"] or "",
+                "custodian_name": t["cust_name"] or "", "custodian_phone": t["cust_phone"] or "",
+                "custodian_email": t["cust_email"] or "", "custodian_notes": t["cust_notes"] or "",
+                "custodian_time": t["cust_ts"] or "",
             })
         return out
 
@@ -434,11 +552,11 @@ class Store:
         step = max(1, len(rows) // 720)  # at most about 720 points per chart
         return [dict(r) for r in rows[::step]]
 
-    def dashboard(self) -> dict:
-        return {"generated": iso(now_utc()), "thresholds": {
+    def dashboard(self, software_latest: str | None = None) -> dict:
+        return {"generated": iso(now_utc()), "fleet": self.fleet_reference(software_latest), "thresholds": {
                     "latency_ms": DEGRADED_LATENCY_MS, "obstruction_pct": DEGRADED_OBSTRUCTION * 100,
                     "drop_pct": DEGRADED_DROP_RATE * 100, "stale_intervals": STALE_AFTER_INTERVALS},
-                "terminals": [_nulls(r) for r in self.terminal_rows()],
+                "terminals": [_nulls(r) for r in self.terminal_rows(software_latest)],
                 "hourly": [_nulls(r) for r in self.hourly_rows()],
                 "outages": [_nulls(r) for r in self.outage_rows()],
                 "events": self.event_rows()}
@@ -718,8 +836,9 @@ def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = N
             if not self._person_ok():
                 return
             if path == "/ui/data.json":
+                latest = ((admin.status().get("latest") or {}).get("tag") if admin is not None else None)
                 with store.lock:
-                    body = json.dumps(store.dashboard(), separators=(",", ":"))
+                    body = json.dumps(store.dashboard(latest if isinstance(latest, str) else None), separators=(",", ":"))
                 return self._send(200, body, "application/json")
             if path == "/ui/admin.json" and admin is not None:
                 with store.lock:
@@ -798,6 +917,35 @@ def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = N
             log.info("location for %s %s", tid, "cleared" if lat is None else f"pinned at {lat}, {lon}")
             self._send(200, json.dumps({"ok": True}) + "\n", "application/json")
 
+        def _post_custodian(self):
+            if dashboard is None:
+                return self._send(404, "not found\n")
+            if not self._person_ok():
+                return
+            if not self._same_origin():
+                return self._send(403, "forbidden\n")
+            body = self._read_json()
+            if body is None:
+                return
+            tid = body.get("terminal_id") if isinstance(body, dict) else None
+            if not isinstance(tid, str) or not tid:
+                return self._send(400, "terminal_id is required\n")
+            cust = {}
+            for k, limit in CUSTODIAN_FIELDS.items():
+                v = body.get(k, "")
+                if not isinstance(v, str):
+                    return self._send(400, f"{k} must be text\n")
+                v = v.strip() if k == "notes" else " ".join(v.split())
+                if len(v) > limit:
+                    return self._send(400, f"{k} is too long (at most {limit} characters)\n")
+                cust[k] = v
+            if cust["email"] and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", cust["email"]):
+                return self._send(400, "that email address doesn't look right\n")
+            if not store.set_custodian(tid, cust):
+                return self._send(404, "no such terminal\n")
+            log.info("custodian for %s %s", tid, "saved" if any(cust.values()) else "removed")
+            self._send(200, json.dumps({"ok": True}) + "\n", "application/json")
+
         def _post_admin(self):
             if dashboard is None or admin is None:
                 return self._send(404, "not found\n")
@@ -821,6 +969,8 @@ def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = N
                 return self._post_admin()
             if self.path == "/ui/location":
                 return self._post_location()
+            if self.path == "/ui/custodian":
+                return self._post_custodian()
             if self.path != "/v1/readings":
                 return self._send(404, "not found\n")
             if not self._authed():

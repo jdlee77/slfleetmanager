@@ -94,6 +94,31 @@ It shows each dish's status, latency and throughput history (1 hour to 7 days),
 a map, a 24-hour connection history, outages and activity, and refreshes every
 30 seconds. The Export menu downloads the four CSV files.
 
+### Needs attention, custodians and SITREP
+
+- **Needs attention.** The terminal list puts the most urgent first, with the
+  reasons on each row: offline (and for how long), a failed or unfinished
+  firmware update, firmware 14 or more days older than the newest any dish in
+  the fleet runs (Starlink names firmware by build date; it publishes no
+  "current" version, so the fleet's newest is the yardstick), no firmware update
+  in 30 days, Pi software older than the latest release, and no map position.
+  The **Needs attention** filter and summary tile count the warnings and
+  critical ones.
+- **Last seen.** An offline terminal's detail panel shows what the dish reported
+  the last time it answered: latency, speeds, obstruction, alerts and firmware,
+  with when that firmware was installed and the fleet's newest beside it.
+- **Custodian.** Each terminal can have the person who looks after it on site:
+  name, phone, email and notes, edited on the dashboard and included in
+  `terminals.csv`. **Message for custodian** writes a plain-text note for them
+  (what's wrong, what to do: power it on, leave it on overnight to update,
+  restart it) to copy into a text or email. Nothing is sent by the system.
+- **SITREP.** The button at the top writes a plain-text status report to copy
+  into a briefing or email: counts by status and region, uptime and latency, the
+  needs-attention list with custodians, and outages in the last 24 hours.
+
+`terminals.csv` keeps the prototype's columns first and adds `needs_attention`
+and the custodian columns after them.
+
 The page is plain HTTP, which is fine on your own network. Over the internet,
 reach it through Tailscale or put HTTPS in front (see Step 8 of the setup guide).
 

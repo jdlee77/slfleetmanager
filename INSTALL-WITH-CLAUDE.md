@@ -224,6 +224,14 @@ answers, so pressing Enter keeps them.
   (or paste coordinates) and **Save**. Other sources, in order: dish GPS (needs
   location access in the Starlink app, Settings → Advanced; not on every plan),
   a USB GPS on the Pi, a Peplink router's GPS, or the fixed LAT/LON.
+- **Needs attention** (v0.4.0 and later): the terminal list puts the most urgent
+  first with reasons (offline, failed update, firmware behind the fleet's newest
+  or unchanged for 30 days, old Pi software, no map position). Offline terminals
+  show what they reported when last seen.
+- **Custodian:** in a terminal's details, **Add custodian** stores the on-site
+  contact; **Message for custodian** writes a note to copy into a text or email.
+- **SITREP** (top of the page): a plain-text status report to copy into a
+  briefing.
 - It's plain HTTP: fine at home; for remote access use Tailscale, never open
   port 8080 to the internet.
 

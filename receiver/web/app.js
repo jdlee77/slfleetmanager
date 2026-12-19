@@ -6,7 +6,8 @@
   var state = {
     data: null, selected: null, filter: "All", query: "", hours: 6,
     series: null, seriesFor: null, lastOk: null, failing: false, world: null,
-    view: null, dragged: false, streets: readPref("streets") !== "off", tileBox: null, land: null, picking: null, draft: null, draftText: "", locMsg: "", saving: false
+    view: null, dragged: false, streets: readPref("streets") !== "off", tileBox: null, land: null, picking: null, draft: null, draftText: "", locMsg: "", saving: false,
+    custEdit: null, custDraft: null, custMsg: ""
   };
   function readPref(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
   var LOC_SOURCES = {
@@ -138,10 +139,27 @@
     return null;
   }
   var ORDER = { Offline: 0, Degraded: 1, New: 2, Online: 3 };
+  // Most urgent first: the attention score (offline, failed updates, old firmware...), then status,
+  // then the longest-silent, then by site and name.
   function sorted(ts) {
     return ts.slice().sort(function (a, b) {
-      return (ORDER[a.status] - ORDER[b.status]) || String(a.site).localeCompare(b.site) || String(a.name).localeCompare(b.name);
+      return ((b.attention_score || 0) - (a.attention_score || 0)) || (ORDER[a.status] - ORDER[b.status]) ||
+        String(a.last_seen || "").localeCompare(String(b.last_seen || "")) ||
+        String(a.site).localeCompare(b.site) || String(a.name).localeCompare(b.name);
     });
+  }
+  // "Needs attention" counts warnings and critical reasons; info-only reasons (no map position,
+  // no custodian, Pi software behind) still sort a terminal up but don't count.
+  function urgent(x) {
+    return (x.attention || []).some(function (a) { return a.level !== "info"; });
+  }
+  var LEVEL = { critical: "Offline", warning: "Degraded", info: "New" };
+  function reasonChips(x, max) {
+    // the status pill already says Degraded
+    var a = (x.attention || []).filter(function (r) { return r.key !== "degraded"; }), shown = max ? a.slice(0, max) : a;
+    return shown.map(function (r) {
+      return '<span class="why lvl-' + esc(r.level) + '">' + (r.level === "info" ? "" : glyph(LEVEL[r.level])) + esc(r.text) + "</span>";
+    }).join("") + (max && a.length > max ? '<span class="why lvl-info">+' + (a.length - max) + "</span>" : "");
   }
 
   // ------------------------------------------------------------ render
@@ -188,8 +206,8 @@
       ["Online", '<span class="st">' + glyph("Online") + "Online</span>", countOf("Online"), "of " + ts.length],
       ["Degraded", '<span class="st">' + glyph("Degraded") + "Degraded</span>", countOf("Degraded"), "slow, obstructed or alerting"],
       ["Offline", '<span class="st">' + glyph("Offline") + "Offline</span>", countOf("Offline"), "not connected"],
-      ["lat", "Median latency", lat == null ? "–" : fmt(lat, 0, "ms"), "to the Starlink network"],
-      ["down", "Current downlink", fmt(down, down < 10 ? 1 : 0, "Mbps"), "uplink " + plain(up, 1, " Mbps")],
+      ["att", "Needs attention", ts.filter(urgent).length, "offline, failing updates or old firmware"],
+      ["lat", "Median latency", lat == null ? "–" : fmt(lat, 0, "ms"), "fleet now: " + plain(down, down < 10 ? 1 : 0, " Mbps") + " down, " + plain(up, 1, " Mbps") + " up"],
       ["upt", "Uptime, 24 h", upt == null ? "–" : fmt(upt, upt >= 99.95 ? 0 : 1, "%"), "fleet average"]
     ];
     $("kpis").innerHTML = tiles.map(function (k) {
@@ -199,20 +217,21 @@
   }
 
   function renderFilters() {
-    var opts = ["All", "Online", "Degraded", "Offline"];
+    var opts = ["All", "Attention", "Online", "Degraded", "Offline"];
     $("filters").innerHTML = opts.map(function (o) {
-      var n = o === "All" ? state.data.terminals.length : countOf(o);
+      var n = o === "All" ? state.data.terminals.length : o === "Attention" ? state.data.terminals.filter(urgent).length : countOf(o);
       return '<button type="button" class="chip" data-f="' + o + '" aria-pressed="' + (state.filter === o) + '">' +
-        (o === "All" ? "" : glyph(o)) + o + " " + n + "</button>";
+        (o === "All" ? "" : o === "Attention" ? glyph("Degraded") : glyph(o)) + (o === "Attention" ? "Needs attention" : o) + " " + n + "</button>";
     }).join("");
   }
 
   function visible() {
     var q = state.query.trim().toLowerCase();
     return sorted(state.data.terminals).filter(function (x) {
-      if (state.filter !== "All" && x.status !== state.filter) return false;
+      if (state.filter === "Attention" ? !urgent(x) : state.filter !== "All" && x.status !== state.filter) return false;
       if (!q) return true;
-      return [x.name, x.site, x.region, x.terminal_id, x.hardware].join(" ").toLowerCase().indexOf(q) >= 0;
+      return [x.name, x.site, x.region, x.terminal_id, x.hardware, x.custodian_name, x.software_version]
+        .join(" ").toLowerCase().indexOf(q) >= 0;
     });
   }
 
@@ -233,15 +252,17 @@
           "</b></span><span>Obstr. <b>" + plain(x.obstruction_pct, 1, "%") + "</b></span>";
       return '<li><button type="button" class="term" data-id="' + esc(x.terminal_id) + '" aria-current="' + (x.terminal_id === state.selected) + '">' +
         '<span class="name">' + esc(x.name) + '</span>' + pill(x.status) +
-        '<span class="meta"><span>' + esc(x.site || "–") + "</span>" + meta + "</span></button></li>";
+        '<span class="meta"><span>' + esc(x.site || "–") + "</span>" + meta + "</span>" +
+        (urgent(x) ? '<span class="whys">' + reasonChips(x, 2) + "</span>" : "") + "</button></li>";
     }).join("");
   }
 
   function renderDetail() {
     var x = byId(state.selected);
     var el = $("detail");
-    var inp = document.activeElement && document.activeElement.id === "loc-input" ? document.activeElement : null;
-    var caret = inp ? [inp.selectionStart, inp.selectionEnd] : null;
+    // keep typing in a form across the 30-second refresh
+    var ae = document.activeElement, keepId = ae && (ae.id === "loc-input" || /^cust-/.test(ae.id)) ? ae.id : null;
+    var caret = keepId && ae.setSelectionRange ? [ae.selectionStart, ae.selectionEnd] : null;
     if (!x) {
       el.innerHTML = '<p class="muted empty">Select a terminal to see its details.</p>';
       return;
@@ -258,20 +279,26 @@
     var cause = off
       ? '<div class="cause"><b>Offline:</b> ' + esc(x.cause || "not connected") + ". Last seen " + esc(ago(x.last_seen)) + ".</div>"
       : x.status === "Degraded" ? '<div class="cause warn"><b>Degraded:</b> ' + esc(reasons.join(", ")) + ".</div>" : "";
+    var fleet = state.data.fleet || {};
+    var newest = fleet.firmware_newest, fwOld = newest && x.software_version && x.software_version !== newest;
+    // when offline, show what the dish reported the last time it answered
     var stats = [
-      ["Latency", off ? "–" : fmt(x.latency_ms, 0, "ms")],
-      ["Downlink", off ? "–" : fmt(x.downlink_mbps, 1, "Mbps")],
-      ["Uplink", off ? "–" : fmt(x.uplink_mbps, 1, "Mbps")],
-      ["Obstruction", off ? "–" : fmt(x.obstruction_pct, 1, "%")],
+      [off ? "Latency, last seen" : "Latency", fmt(off ? x.seen_latency_ms : x.latency_ms, 0, "ms")],
+      [off ? "Downlink, last seen" : "Downlink", fmt(off ? x.seen_downlink_mbps : x.downlink_mbps, 1, "Mbps")],
+      [off ? "Uplink, last seen" : "Uplink", fmt(off ? x.seen_uplink_mbps : x.uplink_mbps, 1, "Mbps")],
+      [off ? "Obstruction, last seen" : "Obstruction", fmt(off ? x.seen_obstruction_pct : x.obstruction_pct, 1, "%")],
       ["Uptime, 24 h", fmt(x.uptime_24h_pct, x.uptime_24h_pct >= 99.95 ? 0 : 2, "%")],
       ["Since reboot", isNum(x.hours_since_reboot) ? (x.hours_since_reboot >= 48 ? fmt(x.hours_since_reboot / 24, 1, "days") : fmt(x.hours_since_reboot, 1, "h")) : "–"],
-      ["Firmware", '<span class="small">' + esc(x.software_version || "–") + "</span>"],
-      ["Update", esc(x.update_state || "–")]
+      ["Firmware", '<span class="small">' + (fwOld ? glyph("Degraded") : "") + esc(x.software_version || "–") + "</span>"],
+      ["Update", esc((off ? x.seen_update_state : x.update_state) || "–")]
     ];
-    var alerts = x.alerts ? x.alerts.split("; ").map(function (a) { return '<span class="pill">' + glyph("Degraded") + esc(a) + "</span>"; }).join("") : "None";
+    var attn = (x.attention || []).length
+      ? '<div class="attn"><div class="attn-h">Needs attention</div><div class="whys">' + reasonChips(x) + "</div></div>" : "";
+    var alertText = off ? x.seen_alerts : x.alerts;
+    var alerts = alertText ? alertText.split("; ").map(function (a) { return '<span class="pill">' + glyph("Degraded") + esc(a) + "</span>"; }).join("") : "None";
     el.innerHTML =
       '<div class="detail-head"><div><h2>' + esc(x.name) + '</h2><div class="ids">' + esc(x.site || "–") +
-      (x.region ? " · " + esc(x.region) : "") + " · " + esc(x.terminal_id) + "</div></div>" + pill(x.status) + "</div>" + cause +
+      (x.region ? " · " + esc(x.region) : "") + " · " + esc(x.terminal_id) + "</div></div>" + pill(x.status) + "</div>" + cause + attn +
       '<div class="stats">' + stats.map(function (s) { return '<div class="stat"><div class="k">' + s[0] + '</div><div class="v">' + s[1] + "</div></div>"; }).join("") + "</div>" +
       '<div class="chart-title"><h3>History</h3><div class="seg" role="group" aria-label="Time range" id="range">' +
       [[1, "1 h"], [6, "6 h"], [24, "24 h"], [168, "7 d"]].map(function (r) {
@@ -283,12 +310,171 @@
       '<div class="legend"><span><span class="ln ln-1"></span>Downlink</span><span><span class="ln ln-2"></span>Uplink</span></div></div>' +
       '<div class="chart-block"><div class="chart-title"><h3>Status</h3></div><div class="chart" id="c-st"></div>' +
       '<div class="legend">' + legendStatus() + "</div></div>" +
-      '<dl class="info-list"><dt>Hardware</dt><dd>' + esc(x.hardware || "–") + "</dd><dt>Alerts</dt><dd class=\"alerts\">" + alerts +
+      '<dl class="info-list"><dt>Custodian</dt><dd>' + custodianHtml(x) + "</dd>" +
+      "<dt>Firmware</dt><dd>" + firmwareHtml(x, newest) + "</dd>" +
+      "<dt>Pi software</dt><dd>" + esc(x.agent_version || "–") +
+      (fleet.software_latest && x.attention && x.attention.some(function (a) { return a.key === "software_behind"; })
+        ? ' <span class="small muted">(latest ' + esc(fleet.software_latest) + ")</span>" : "") + "</dd>" +
+      "<dt>Hardware</dt><dd>" + esc(x.hardware || "–") + "</dd><dt>" + (off ? "Alerts, last seen" : "Alerts") + "</dt><dd class=\"alerts\">" + alerts +
       "</dd><dt>Last reading</dt><dd>" + esc(x.last_reading ? dateTime(t(x.last_reading)) + " (" + ago(x.last_reading) + ")" : "–") +
       "</dd><dt>Location</dt><dd>" + locationHtml(x) +
       "</dd><dt>Agent</dt><dd>" + esc(x.agent_id || "–") + ", every " + esc(x.interval_s) + " s</dd></dl>";
-    if (caret && $("loc-input")) { $("loc-input").focus(); $("loc-input").setSelectionRange(caret[0], caret[1]); }
+    if (keepId && $(keepId)) { $(keepId).focus(); if (caret) $(keepId).setSelectionRange(caret[0], caret[1]); }
     renderCharts();
+  }
+  function firmwareHtml(x, newest) {
+    if (!x.software_version) return "–";
+    var since = x.firmware_since ? (x.firmware_since_floor ? "seen since " : "installed ") + dateTime(t(x.firmware_since)) +
+      " (" + ago(x.firmware_since).replace(" ago", "") + (x.firmware_since_floor ? " or more" : "") + ")" : "";
+    var h = '<span class="num">' + esc(x.software_version) + "</span>" + (since ? '<div class="small muted">' + esc(since) + "</div>" : "");
+    if (newest && newest !== x.software_version) h += '<div class="small muted">Newest in the fleet: <span class="num">' + esc(newest) + "</span></div>";
+    else if (newest) h += '<div class="small muted">The newest in the fleet.</div>';
+    return h;
+  }
+
+  // ------------------------------------------------------------ custodian
+  var CUST = [["name", "Name", "text", 100], ["phone", "Phone", "tel", 40], ["email", "Email", "email", 120]];
+  function custodianHtml(x) {
+    if (state.custEdit === x.terminal_id) {
+      var d = state.custDraft || {};
+      return '<div class="cust-form">' + CUST.map(function (f) {
+        return '<label for="cust-' + f[0] + '" class="small muted">' + f[1] + '</label><input id="cust-' + f[0] + '" class="search" type="' + f[2] +
+          '" maxlength="' + f[3] + '" autocomplete="off" value="' + esc(d[f[0]] || "") + '">';
+      }).join("") +
+        '<label for="cust-notes" class="small muted">Notes (where the dish is, access, best time to call)</label>' +
+        '<textarea id="cust-notes" class="search" rows="3" maxlength="500">' + esc(d.notes || "") + "</textarea>" +
+        (state.custMsg ? '<p class="small loc-msg" role="alert">' + esc(state.custMsg) + "</p>" : "") +
+        '<div class="loc-actions"><button type="button" class="btn primary small-btn" data-act="save-cust"' + (state.saving ? " disabled" : "") + ">Save</button>" +
+        '<button type="button" class="btn small-btn" data-act="cancel-cust">Cancel</button>' +
+        ((x.custodian_name || x.custodian_phone || x.custodian_email || x.custodian_notes) ? '<button type="button" class="btn small-btn" data-act="clear-cust">Remove</button>' : "") +
+        "</div></div>";
+    }
+    var has = x.custodian_name || x.custodian_phone || x.custodian_email;
+    var h = has ? esc(x.custodian_name || "") +
+      (x.custodian_phone ? '<div><a href="tel:' + esc(x.custodian_phone.replace(/[^0-9+]/g, "")) + '">' + esc(x.custodian_phone) + "</a></div>" : "") +
+      (x.custodian_email ? '<div><a href="mailto:' + esc(x.custodian_email) + '">' + esc(x.custodian_email) + "</a></div>" : "")
+      : '<span class="muted">None on file.</span>';
+    if (x.custodian_notes) h += '<div class="small muted cust-notes">' + esc(x.custodian_notes) + "</div>";
+    return h + '<div class="loc-actions"><button type="button" class="btn small-btn" data-act="edit-cust">' + (has || x.custodian_notes ? "Edit" : "Add custodian") + "</button>" +
+      ((x.attention || []).some(function (a) { return a.key !== "no_custodian" && a.key !== "no_location"; })
+        ? '<button type="button" class="btn small-btn" data-act="msg-cust">Message for custodian</button>' : "") + "</div>";
+  }
+  function editCustodian() {
+    var x = byId(state.selected);
+    if (!x) return;
+    state.custEdit = x.terminal_id;
+    state.custDraft = { name: x.custodian_name || "", phone: x.custodian_phone || "", email: x.custodian_email || "", notes: x.custodian_notes || "" };
+    state.custMsg = "";
+    renderDetail();
+    if ($("cust-name")) $("cust-name").focus();
+  }
+  function stopCustodian() { state.custEdit = null; state.custDraft = null; state.custMsg = ""; state.saving = false; renderDetail(); }
+  function saveCustodian(clear) {
+    var id = state.custEdit, d = clear ? { name: "", phone: "", email: "", notes: "" } : state.custDraft;
+    if (!id || !d) return;
+    if (d.email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(d.email.trim())) { state.custMsg = "That email address doesn’t look right."; renderDetail(); return; }
+    if (clear && !window.confirm("Remove the custodian for this terminal?")) return;
+    state.saving = true;
+    fetch("ui/custodian", {
+      method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ terminal_id: id, name: d.name, phone: d.phone, email: d.email, notes: d.notes })
+    }).then(function (r) {
+      if (!r.ok) return r.text().then(function (tx) { throw new Error(tx.trim() || "The receiver answered " + r.status); });
+      state.custEdit = null; state.custDraft = null; state.custMsg = ""; state.saving = false;
+      return load();
+    }).catch(function (e) { state.saving = false; state.custMsg = "Not saved: " + (e.message || e); renderDetail(); });
+  }
+
+  // ------------------------------------------------------------ text for people: custodian message and SITREP
+  function zulu(d) { return d.toISOString().replace(/:\d\d\.\d{3}Z$/, "Z").replace("T", " "); }
+  function has(x, key) { return (x.attention || []).some(function (a) { return a.key === key; }); }
+  function custodianMessage(x) {
+    var newest = (state.data.fleet || {}).firmware_newest, off = x.status === "Offline";
+    var L = [];
+    L.push("Hello" + (x.custodian_name ? " " + x.custodian_name.split(" ")[0] : "") + ",");
+    L.push("");
+    L.push("The Starlink terminal \u201c" + x.name + "\u201d at " + (x.site || "your site") + " needs a little help.");
+    L.push("");
+    if (off) L.push("- It last connected " + (x.last_seen ? dateTime(t(x.last_seen)) + " (" + ago(x.last_seen) + ")" : "a while ago") + ".");
+    else if (x.status === "Degraded") L.push("- It is connected but running poorly right now.");
+    if (x.software_version) L.push("- Its software is " + x.software_version + (newest && newest !== x.software_version ? "; the newest in our fleet is " + newest + "." : "."));
+    if (has(x, "update_failed")) L.push("- Its last software update failed.");
+    if (has(x, "reboot")) L.push("- It needs a restart to finish a software update.");
+    if (has(x, "firmware_stale")) L.push("- It hasn\u2019t updated its software in a long time.");
+    L.push("");
+    L.push("Could you please:");
+    var n = 1;
+    if (off) L.push(n++ + ". Check that the dish and its router are plugged in and powered on, and the cable between them is connected.");
+    if (has(x, "update_failed") || has(x, "reboot")) L.push(n++ + ". Restart it: unplug the power for 30 seconds, then plug it back in.");
+    if (has(x, "firmware_behind") || has(x, "firmware_stale") || has(x, "update_failed") || off) {
+      L.push(n++ + ". Leave it powered on overnight with a clear view of the sky, so it can download and install the latest software by itself.");
+    }
+    if (x.status === "Degraded") L.push(n++ + ". Check nothing new is blocking its view of the sky (trees, buildings, snow).");
+    L.push(n++ + ". Reply to let me know when that\u2019s done, or if anything looks damaged.");
+    L.push("");
+    L.push("Terminal ID: " + x.terminal_id);
+    L.push("");
+    L.push("Thank you!");
+    return L.join("\n");
+  }
+  function sitrep() {
+    var d = state.data, ts = d.terminals, now = new Date();
+    var count = function (list, s) { return list.filter(function (x) { return x.status === s; }).length; };
+    var live = ts.filter(function (x) { return x.status !== "Offline"; });
+    var lat = median(live.map(function (x) { return x.latency_ms; }).filter(isNum));
+    var upt = ts.length ? ts.reduce(function (sum, x) { return sum + (x.uptime_24h_pct || 0); }, 0) / ts.length : null;
+    var L = ["STARLINK FLEET STATUS REPORT",
+      "As of " + now.toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) + " local (" + zulu(now) + ")", "",
+      "Terminals: " + ts.length + "  |  Online " + count(ts, "Online") + "  |  Degraded " + count(ts, "Degraded") + "  |  Offline " + count(ts, "Offline") +
+        (count(ts, "New") ? "  |  New " + count(ts, "New") : ""),
+      "Fleet uptime, last 24 h: " + (upt == null ? "–" : upt.toFixed(1) + "%") + "  |  Median latency: " + (lat == null ? "–" : Math.round(lat) + " ms")];
+    if ((d.fleet || {}).firmware_newest) L.push("Newest firmware in the fleet: " + d.fleet.firmware_newest);
+    var regions = {};
+    ts.forEach(function (x) { (regions[x.region || "No region"] = regions[x.region || "No region"] || []).push(x); });
+    var names = Object.keys(regions).sort();
+    if (names.length > 1) {
+      L.push("", "By region:");
+      names.forEach(function (r) {
+        var g = regions[r];
+        L.push("- " + r + ": " + g.length + " terminal" + (g.length === 1 ? "" : "s") + ", " + count(g, "Online") + " online, " +
+          count(g, "Degraded") + " degraded, " + count(g, "Offline") + " offline");
+      });
+    }
+    var att = sorted(ts).filter(urgent);
+    L.push("", "Needs attention (" + att.length + "):");
+    if (!att.length) L.push("- None.");
+    att.forEach(function (x, i) {
+      L.push((i + 1) + ". " + x.name + ", " + (x.site || "no site") + (x.region ? " (" + x.region + ")" : "") + ": " +
+        x.attention.filter(function (a) { return a.key !== "no_custodian"; }).map(function (a) { return a.text; }).join("; "));
+      var c = [x.custodian_name, x.custodian_phone, x.custodian_email].filter(Boolean).join(", ");
+      L.push("   Custodian: " + (c || "none on file"));
+    });
+    var outs = d.outages || [];
+    var ongoing = outs.filter(function (o) { return o.ongoing === "yes"; }).length;
+    L.push("", "Outages in the last 24 h: " + outs.length + (ongoing ? " (" + ongoing + " ongoing)" : ""));
+    return L.join("\n");
+  }
+  function showText(title, text, note) {
+    var dlg = $("textdlg");
+    $("textdlg-title").textContent = title;
+    $("textdlg-note").textContent = note || "";
+    $("textdlg-text").value = text;
+    $("textdlg-msg").textContent = "";
+    if (dlg.showModal) dlg.showModal(); else dlg.setAttribute("open", "");
+    $("textdlg-text").focus();
+    $("textdlg-text").setSelectionRange(0, 0);
+    $("textdlg-text").scrollTop = 0;
+  }
+  function copyText() {
+    var ta = $("textdlg-text"), done = function () { $("textdlg-msg").textContent = "Copied. Paste it into your email, text or report."; };
+    var fallback = function () {
+      ta.focus(); ta.select();
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+      if (ok) done(); else $("textdlg-msg").textContent = "Select the text and copy it (Ctrl+C or Cmd+C).";
+    };
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(ta.value).then(done, fallback);
+    else fallback();
   }
   function locationHtml(x) {
     if (state.picking === x.terminal_id) {
@@ -985,6 +1171,7 @@
   function select(id) {
     if (id === state.selected) return;
     if (state.picking) { state.picking = null; state.draft = null; state.draftText = ""; state.locMsg = ""; }
+    if (state.custEdit) { state.custEdit = null; state.custDraft = null; state.custMsg = ""; }
     state.selected = id;
     state.series = null;
     renderList();
@@ -1012,8 +1199,22 @@
     else if (b.dataset.act === "cancel-pick") stopPick();
     else if (b.dataset.act === "save-loc") saveLocation();
     else if (b.dataset.act === "unpin") removePin();
+    else if (b.dataset.act === "edit-cust") editCustodian();
+    else if (b.dataset.act === "cancel-cust") stopCustodian();
+    else if (b.dataset.act === "save-cust") saveCustodian(false);
+    else if (b.dataset.act === "clear-cust") saveCustodian(true);
+    else if (b.dataset.act === "msg-cust") {
+      var mx = byId(state.selected);
+      if (mx) showText("Message for the custodian", custodianMessage(mx),
+        "Edit it as you like, then copy it into a text or email" + (mx.custodian_name ? " to " + mx.custodian_name : "") + ".");
+    }
+    else if (b.id === "sitrep") showText("SITREP: Starlink fleet status", sitrep(), "A plain-text summary for a briefing, email or log. Edit it as you like.");
+    else if (b.id === "textdlg-copy") copyText();
+    else if (b.id === "textdlg-close") { var dl = $("textdlg"); if (dl.close) dl.close(); else dl.removeAttribute("open"); }
   });
   document.addEventListener("input", function (ev) {
+    var cm = /^cust-(name|phone|email|notes)$/.exec(ev.target.id);
+    if (cm && state.custDraft) { state.custDraft[cm[1]] = ev.target.value; return; }
     if (ev.target.id !== "loc-input") return;
     state.draftText = ev.target.value;
     var p = parseCoords(state.draftText);
@@ -1027,9 +1228,11 @@
   });
   document.addEventListener("keydown", function (ev) {
     if (ev.target.id === "loc-input" && ev.key === "Enter") { ev.preventDefault(); saveLocation(); }
+    if (/^cust-(name|phone|email)$/.test(ev.target.id) && ev.key === "Enter") { ev.preventDefault(); saveCustodian(false); }
   });
   document.addEventListener("keydown", function (ev) {
     if (ev.key === "Escape" && state.picking) { stopPick(); return; }
+    if (ev.key === "Escape" && state.custEdit && /^cust-/.test(ev.target.id || "")) { stopCustodian(); return; }
     if (ev.key === "Escape") { hideTip(); var m = document.querySelector("details.menu[open]"); if (m) m.open = false; }
     if ((ev.key === "Enter" || ev.key === " ") && ev.target.classList && ev.target.classList.contains("pin")) ev.target.dispatchEvent(new MouseEvent("click"));
   });
