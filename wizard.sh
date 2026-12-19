@@ -370,12 +370,12 @@ q_confirm() {
   esac
   if [[ "$MODE" != agent ]]; then
     if [[ "$DASHBOARD" == yes ]]; then
-      s+="  Dashboard: on$( [[ "$LISTEN" == lan ]] && echo ", open to this network")\n"
+      s+="  Dashboard: on$( [[ "$LISTEN" == lan ]] && echo ", open to this network" || true)\n"
     else s+="  Dashboard: off\n"; fi
   fi
   if [[ "$MODE" != receiver ]]; then
     s+="  Site:      $SITE${REGION:+ ($REGION)}\n  Dish:      $DISH_NAME, read every ${INTERVAL}s\n"
-    s+="  Location:  ${LOCATION:-from the dish}$( [[ "$GPS" == yes ]] && echo ", USB GPS first")\n"
+    s+="  Location:  ${LOCATION:-from the dish}$( [[ "$GPS" == yes ]] && echo ", USB GPS first" || true)\n"
     s+="  Read-only: $READONLY\n"
   fi
   s+="  Tailscale: $USE_TAILSCALE\n"
