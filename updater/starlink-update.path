@@ -1,8 +1,9 @@
 [Unit]
-Description=Watch for software update requests from the dashboard
+Description=Watch for software update requests from the dashboard or the field agent
 
 [Path]
 PathExists=/var/lib/starlink-receiver/update-request.json
+PathExists=/var/lib/starlink-agent/update-request.json
 Unit=starlink-update.service
 
 [Install]

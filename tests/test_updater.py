@@ -203,6 +203,70 @@ class UpdaterTest(unittest.TestCase):
         self.assertIn("unknown", admin.request({"action": "rm -rf"}))
         self.assertIn("tag", admin.request({"action": "install", "tag": "$(reboot)"}))
 
+    def test_requests_from_the_agent(self):
+        """The central dashboard pushed an update: the agent's request file can only ask for an install."""
+        self.save_token()
+        agent_req = os.path.join(self.paths["rx"], "agent-request.json")
+        env = {"STARLINK_UPDATE_AGENT_REQUEST": agent_req}
+
+        def leave(obj):
+            with open(agent_req, "w") as f:
+                json.dump(obj, f)
+
+        leave({"action": "token", "token": "github_pat_" + "B" * 40})
+        self.updater("request", env=env)
+        self.assertFalse(os.path.exists(agent_req))
+        with open(os.path.join(self.paths["conf"], "token")) as f:
+            self.assertEqual(f.read().strip(), TOKEN)                  # settings can't come from the agent
+        self.assertIn("wasn't a valid install request", self.status()["log"][-1])
+        os.symlink(os.path.join(self.paths["conf"], "config.toml"), agent_req)
+        self.updater("request", env=env)
+        self.assertFalse(os.path.lexists(agent_req))                   # links aren't followed, just removed
+        self.assertTrue(os.path.exists(os.path.join(self.paths["conf"], "config.toml")))
+        leave({"action": "install", "tag": "v0.1.0"})
+        self.updater("request", env=env)
+        self.assertIn("already has v0.2.0", self.status()["message"])
+        leave({"action": "install", "tag": TAG, "id": "0123456789abcdef"})
+        p = self.updater("request", env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((self.status()["installed"], self.status()["last_result"]["ok"]), (TAG, True))
+
+    def test_push_from_the_dashboard_to_a_field_pi(self):
+        """Dashboard -> receiver reply -> agent -> request file -> updater installs."""
+        import starlink_receiver as rcv
+        sys.path.insert(0, os.path.join(ROOT, "agent"))
+        import starlink_agent as agent
+        self.save_token()
+        self.updater("check")
+        store = rcv.Store(os.path.join(self.tmp.name, "fleet.db"))
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), rcv.make_handler(store, {"agent-token"}))
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        agent_req = os.path.join(self.paths["rx"], "agent-request.json")
+        cfg = {"receiver_url": f"http://127.0.0.1:{srv.server_address[1]}/v1/readings", "token": "agent-token"}
+        status_path = os.path.join(self.paths["state"], "status.json")
+        orders = agent.UpdateOrders(agent_req)
+
+        def cycle(version):
+            box = agent.Outbox(100, None)
+            box.add([{"ts": rcv.iso(rcv.now_utc()), "terminal_id": "ut-1", "reachable": True, "state": "CONNECTED"}])
+            meta = {"agent_id": "pi-field", "site": "Field", "version": version, "remote_update": True,
+                    "updater": agent.updater_status(status_path)}
+            sent, order = agent.flush(box, cfg, meta)
+            self.assertEqual(sent, 1)
+            return orders.handle(order)
+
+        self.assertFalse(cycle("0.2.0"))
+        self.assertEqual(store.push_update(None, TAG), ["pi-field"])
+        self.assertTrue(cycle("0.2.0"))
+        self.assertFalse(cycle("0.2.0"))                                 # handed over once
+        p = self.updater("request", env={"STARLINK_UPDATE_AGENT_REQUEST": agent_req})
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.status()["installed"], TAG)
+        cycle(TAG[1:])                                                   # the agent restarts on the new version
+        self.assertEqual([a["push"] for a in store.agent_rows()], [None])
+
 
 class AdminEndpointTest(unittest.TestCase):
     def setUp(self):

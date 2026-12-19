@@ -4,7 +4,7 @@
     starlink-update check            look for a newer release
     starlink-update install [TAG]    install the latest release (TAG must be it)
     starlink-update auto             daily timer: check, and install if auto_install is on
-    starlink-update request          handle a request the web dashboard left (path unit)
+    starlink-update request          handle a request the dashboard or the field agent left (path unit)
     starlink-update set-token        read a GitHub token from stdin and keep it (root only)
     starlink-update status           print the current state
 
@@ -39,6 +39,10 @@ import urllib.request
 CONF_DIR = os.environ.get("STARLINK_UPDATE_CONF", "/etc/starlink-update")
 STATE_DIR = os.environ.get("STARLINK_UPDATE_STATE", "/var/lib/starlink-update")
 REQUEST = os.environ.get("STARLINK_UPDATE_REQUEST", "/var/lib/starlink-receiver/update-request.json")
+# Left by the field agent when the central dashboard pushes an update. The agent runs as an
+# unprivileged user, so this file can only ask to install the latest release (see handle_agent_request).
+AGENT_REQUEST = os.environ.get("STARLINK_UPDATE_AGENT_REQUEST", "/var/lib/starlink-agent/update-request.json")
+TAG_RE = r"v?\d+(\.\d+){0,3}[A-Za-z0-9.\-]*"
 SETUP_DIR = os.environ.get("STARLINK_SETUP_DIR", "/opt/starlink-setup")
 API = os.environ.get("STARLINK_UPDATE_API", "https://api.github.com")
 DRY = os.environ.get("STARLINK_UPDATE_DRY") == "1"   # tests: don't run installers or systemctl
@@ -416,18 +420,45 @@ def install(st: Status, want: str | None = None) -> None:
             last_result={"tag": rel["tag"], "ok": True, "at": now()})
 
 
-def handle_request(st: Status) -> None:
-    """The dashboard writes update-request.json; this runs it once and removes it."""
+def take_request(path: str) -> dict | None:
+    """Read a request file once and remove it. Doesn't follow links; small files only."""
     try:
-        with open(REQUEST) as f:
-            req = json.load(f)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd) as f:
+            req = json.loads(f.read(4096))
+        return req if isinstance(req, dict) else None
     except (OSError, ValueError):
-        return
+        return None
     finally:
         try:
-            os.remove(REQUEST)
+            os.remove(path)
         except OSError:
             pass
+
+
+def handle_agent_request(st: Status) -> None:
+    """The central dashboard pushed an update; the field agent passed it on. Install only, never
+    settings or tokens, and only the latest release (install() checks that against GitHub)."""
+    if not os.path.lexists(AGENT_REQUEST):
+        return
+    req = take_request(AGENT_REQUEST)
+    tag = (req or {}).get("tag")
+    if not req or req.get("action") != "install" or not isinstance(tag, str) or not re.fullmatch(TAG_RE, tag):
+        st.log("Ignored an update request from the agent that wasn't a valid install request.")
+        return
+    tag = tag if tag.startswith("v") else "v" + tag
+    if vkey(tag) <= vkey(installed_version()):
+        st.save(state="idle", message=f"Asked to install {tag} by the central dashboard; this Pi already has {installed_version()}.")
+        return
+    st.log(f"The central dashboard asked for {tag}")
+    install(st, tag)
+
+
+def handle_request(st: Status) -> None:
+    """The dashboard writes update-request.json (and the agent its own); this runs each once and removes it."""
+    req = take_request(REQUEST) if os.path.lexists(REQUEST) else None
+    if not req:
+        return
     action = req.get("action")
     if action == "check":
         check(st)
@@ -487,7 +518,10 @@ def main() -> None:
                 if load_config()["auto_install"] and vkey(rel["tag"]) > vkey(installed_version()) and rel["bundle"]:
                     install(st)
             elif cmd == "request":
-                handle_request(st)
+                try:
+                    handle_request(st)
+                finally:
+                    handle_agent_request(st)
             else:
                 sys.exit(__doc__)
         except UpdateError as e:

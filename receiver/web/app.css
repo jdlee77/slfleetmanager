@@ -329,3 +329,9 @@ code { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; back
 .textdlg p { margin: 4px 0 0; }
 .textdlg .loc-actions { align-items: center; margin-top: 10px; }
 .stat .v svg { width: 13px; height: 13px; vertical-align: -2px; margin-right: 4px; }
+
+/* Admin: remote updates of field Pis */
+.btn.small { padding: 3px 9px; font-size: 12px; }
+.push { font-size: 13px; max-width: 34ch; }
+.push svg { width: 13px; height: 13px; vertical-align: -2px; margin-right: 4px; }
+.push-actions { display: flex; gap: 6px; margin-top: 6px; }

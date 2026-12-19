@@ -21,6 +21,8 @@ if [[ -f "$HERE/../VERSION" && ! -f /opt/starlink-setup/VERSION && -d /opt/starl
 fi
 systemctl daemon-reload
 systemctl enable --now starlink-update.path starlink-update-check.timer >/dev/null 2>&1 || true
+# pick up new watched paths (v0.5 adds the agent's request file); a running update isn't affected
+systemctl restart starlink-update.path >/dev/null 2>&1 || true
 if [[ "${1:-}" != --upgrade ]]; then
   echo "Updater installed. It checks GitHub daily; the dashboard's Admin page shows the result."
   /usr/local/sbin/starlink-update check || echo "(First check failed; see the message above. A private repository needs: sudo starlink-update set-token)"

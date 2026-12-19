@@ -6,7 +6,8 @@ Accepts readings from agents, keeps them in SQLite, detects outages
 same columns the fleet dashboard uses.
 
 Endpoints (all require  Authorization: Bearer <token>):
-    POST /v1/readings          agents send {"agent": {...}, "readings": [...]}
+    POST /v1/readings          agents send {"agent": {...}, "readings": [...]}; the reply carries
+                               {"update": {"id", "tag"}} while the dashboard wants that agent updated
     GET  /v1/terminals.csv     current state of every terminal
     GET  /v1/hourly.csv        hourly status per terminal, last 24 hours
     GET  /v1/outages.csv       outages that overlap the last 24 hours
@@ -25,6 +26,8 @@ With --dashboard-password-file, it also serves a web dashboard for people:
                                or {"terminal_id", "clear": true} to remove the pin
     POST /ui/custodian         who looks after a terminal: {"terminal_id", "name", "phone", "email",
                                "notes"} (all blank removes it)
+    POST /ui/push-update       update field Pis remotely: {"agents": [agent_id, ...] or "all"},
+                               or {"agents": [...], "cancel": true}
 These take a browser sign-in (HTTP Basic, user "admin") with the dashboard
 password, or the agent Bearer token. Create the password file with:
     starlink_receiver.py hash-password > dashboard.pw   (reads the password from stdin)
@@ -79,7 +82,7 @@ def _read_version() -> str:
                 return f.read().strip()
         except OSError:
             pass
-    return "0.4.0"
+    return "0.5.0"
 
 
 RECEIVER_VERSION = _read_version()
@@ -122,6 +125,9 @@ CREATE TABLE IF NOT EXISTS outages (
   id INTEGER PRIMARY KEY, terminal_id TEXT NOT NULL, start TEXT NOT NULL, end TEXT, cause TEXT);
 CREATE TABLE IF NOT EXISTS events (
   ts TEXT NOT NULL, terminal_id TEXT NOT NULL, kind TEXT, detail TEXT, severity TEXT);
+CREATE TABLE IF NOT EXISTS agents (
+  agent_id TEXT PRIMARY KEY, remote INTEGER, updater TEXT, checkin_ts TEXT,
+  want_tag TEXT, want_id TEXT, want_ts TEXT, want_failed INTEGER);
 CREATE INDEX IF NOT EXISTS readings_ts ON readings(ts);
 CREATE INDEX IF NOT EXISTS outages_open ON outages(terminal_id, end);
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
@@ -350,12 +356,124 @@ class Store:
                         cust.get("name") or ("Contact details saved" if any(vals) else ""), "info")
         return True
 
+    # ------------------------------------------------------------ remote software updates
+    # The dashboard can't reach field Pis (they're behind cellular, Peplinks and firewalls), so it
+    # answers them instead: while an update is wanted, every reply to that agent carries
+    # {"update": {"id", "tag"}}. A v0.5+ agent hands it to its own updater once per id; the updater
+    # only installs the latest release from GitHub whose SHA-256 matches. The agent reports the
+    # updater's status with each batch, and the order is done when the agent reports the new version.
+
+    def agent_checkin(self, agent: dict) -> dict | None:
+        """Note what an agent said about its updater. Returns the update to ask it for, or None."""
+        aid = agent.get("agent_id")
+        if not isinstance(aid, str) or not aid or len(aid) > 200:
+            return None
+        upd = agent.get("updater") if isinstance(agent.get("updater"), dict) else None
+        upd_json = json.dumps(upd)[:4000] if upd is not None else None
+        remote = 1 if agent.get("remote_update") is True else 0
+        ts = iso(now_utc())
+        version = str(agent.get("version") or "")
+        with self.lock:
+            self.db.execute(
+                "INSERT INTO agents (agent_id, remote, updater, checkin_ts) VALUES (?,?,?,?) ON CONFLICT(agent_id) "
+                "DO UPDATE SET remote=excluded.remote, updater=excluded.updater, checkin_ts=excluded.checkin_ts",
+                (aid, remote, upd_json, ts))
+            row = self.db.execute("SELECT * FROM agents WHERE agent_id=?", (aid,)).fetchone()
+            tag = row["want_tag"]
+            if not tag:
+                return None
+            if version and vkey(version) >= vkey(tag):
+                self.db.execute("UPDATE agents SET want_tag=NULL, want_id=NULL, want_ts=NULL, want_failed=NULL "
+                                "WHERE agent_id=?", (aid,))
+                self._agent_event(aid, "Pi software updated", f"{aid} now runs {version}", "info")
+                return None
+            if upd and not row["want_failed"] and self._push_failed(upd, tag, row["want_ts"]):
+                self.db.execute("UPDATE agents SET want_failed=1 WHERE agent_id=?", (aid,))
+                self._agent_event(aid, "Pi update failed", f"{aid}: {upd.get('message') or 'see the Admin page'}"[:300],
+                                  "warning")
+            return {"id": row["want_id"], "tag": tag}
+
+    @staticmethod
+    def _push_failed(upd: dict, tag: str, since: str | None) -> bool:
+        """The updater reported an error, or a failed install of this tag, after the order was made."""
+        since = since or ""
+        last = upd.get("last_result") if isinstance(upd.get("last_result"), dict) else {}
+        if last.get("ok") is False and vkey(str(last.get("tag") or "")) == vkey(tag) and str(last.get("at") or "") >= since:
+            return True
+        return upd.get("state") == "error" and str(upd.get("updated_at") or "") >= since
+
+    def _agent_event(self, aid: str, kind: str, detail: str, severity: str) -> None:
+        ts = iso(now_utc())
+        for r in self.db.execute("SELECT terminal_id FROM terminals WHERE agent_id=?", (aid,)).fetchall():
+            self._event(ts, r["terminal_id"], kind, detail, severity)
+
+    def push_update(self, agent_ids: list[str] | None, tag: str) -> list[str]:
+        """Ask these agents (None: every field Pi) to install tag. Skips connectors and agents
+        already on tag or newer. Returns the agents asked."""
+        tag = tag if tag.startswith("v") else "v" + tag
+        rows = self.db.execute("SELECT agent_id, MAX(agent_version) AS version FROM terminals "
+                               "WHERE agent_id IS NOT NULL GROUP BY agent_id").fetchall()
+        want = None if agent_ids is None else set(agent_ids)
+        asked, ts = [], iso(now_utc())
+        for r in rows:
+            aid, ver = r["agent_id"], r["version"] or ""
+            if (want is not None and aid not in want) or aid.startswith("incontrol:") or ver.startswith("incontrol"):
+                continue
+            if ver and vkey(ver) >= vkey(tag):
+                continue
+            self.db.execute(
+                "INSERT INTO agents (agent_id, want_tag, want_id, want_ts, want_failed) VALUES (?,?,?,?,NULL) "
+                "ON CONFLICT(agent_id) DO UPDATE SET want_tag=excluded.want_tag, want_id=excluded.want_id, "
+                "want_ts=excluded.want_ts, want_failed=NULL", (aid, tag, secrets.token_hex(8), ts))
+            self._agent_event(aid, "Pi update requested", f"{aid}: {ver or 'unknown'} to {tag}", "info")
+            asked.append(aid)
+        return asked
+
+    def cancel_update(self, agent_ids: list[str]) -> int:
+        n = 0
+        for aid in agent_ids:
+            n += self.db.execute("UPDATE agents SET want_tag=NULL, want_id=NULL, want_ts=NULL, want_failed=NULL "
+                                 "WHERE agent_id=? AND want_tag IS NOT NULL", (aid,)).rowcount
+        return n
+
     def agent_rows(self) -> list[dict]:
-        """One row per agent (field Pi or connector): its version and when it last sent."""
+        """One row per agent (field Pi or connector): its version, when it last sent, and its updates."""
         rows = self.db.execute(
-            "SELECT agent_id, MAX(site) AS site, MAX(agent_version) AS version, MAX(last_reading_ts) AS last_reading, "
-            "COUNT(*) AS terminals FROM terminals WHERE agent_id IS NOT NULL GROUP BY agent_id ORDER BY site, agent_id")
-        return [dict(r) for r in rows]
+            "SELECT t.agent_id, MAX(t.site) AS site, MAX(t.agent_version) AS version, MAX(t.last_reading_ts) AS last_reading, "
+            "COUNT(*) AS terminals, a.remote, a.updater, a.checkin_ts, a.want_tag, a.want_ts, a.want_failed "
+            "FROM terminals t LEFT JOIN agents a ON a.agent_id = t.agent_id WHERE t.agent_id IS NOT NULL "
+            "GROUP BY t.agent_id ORDER BY MAX(t.site), t.agent_id")
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                upd = json.loads(d.pop("updater") or "null")
+            except ValueError:
+                upd = None
+            connector = d["agent_id"].startswith("incontrol:") or (d["version"] or "").startswith("incontrol")
+            d["kind"] = "connector" if connector else "pi"
+            d["updater"] = {k: upd.get(k) for k in ("state", "message", "installed", "auto_install", "token_set",
+                                                    "target", "last_result", "updated_at")} if isinstance(upd, dict) else None
+            d["remote"] = bool(d["remote"])
+            d["push"] = self._push_state(d) if d["want_tag"] else None
+            d.pop("want_failed")
+            out.append(d)
+        return out
+
+    @staticmethod
+    def _push_state(d: dict) -> dict:
+        """Where a pushed update is, in words for the Admin page."""
+        tag, upd = d["want_tag"], d["updater"]
+        if not d["remote"]:
+            return {"state": "waiting", "text": f"{tag} requested. This Pi's software is too old to take updates from "
+                    "here: update it once over SSH (sudo starlink-update install) or turn on automatic updates on it."}
+        if upd is None:
+            return {"state": "error", "text": f"{tag} requested, but this Pi has no updater. Run the setup wizard on it again."}
+        if Store._push_failed(upd, tag, d["want_ts"]):
+            return {"state": "error", "text": f"Update to {tag} failed: {upd.get('message') or 'see sudo starlink-update status on the Pi'}"}
+        if upd.get("state") in ("installing", "checking") and (upd.get("updated_at") or "") >= (d["want_ts"] or ""):
+            return {"state": "installing", "text": f"Installing {tag}…"}
+        return {"state": "sent", "text": f"{tag} requested. The Pi picks it up the next time it reports in."}
 
     # ------------------------------------------------------------ housekeeping
     def mark_stale(self) -> None:
@@ -964,9 +1082,41 @@ def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = N
             log.info("admin: %s requested from %s", body.get("action"), self.client_address[0])
             self._send(202, json.dumps({"queued": True}) + "\n", "application/json")
 
+        def _post_push_update(self):
+            if dashboard is None:
+                return self._send(404, "not found\n")
+            if not self._person_ok():
+                return
+            if not self._same_origin():
+                return self._send(403, "forbidden\n")
+            body = self._read_json()
+            if body is None:
+                return
+            if not isinstance(body, dict):
+                return self._send(400, "expected an object\n")
+            ids = body.get("agents")
+            if ids != "all" and not (isinstance(ids, list) and ids and all(isinstance(i, str) and i for i in ids)):
+                return self._send(400, 'agents must be a list of agent ids, or "all"\n')
+            if body.get("cancel"):
+                if ids == "all":
+                    return self._send(400, "cancel needs a list of agent ids\n")
+                with store.lock:
+                    n = store.cancel_update(ids)
+                log.info("push-update cancelled for %s", ", ".join(ids))
+                return self._send(200, json.dumps({"cancelled": n}) + "\n", "application/json")
+            tag = (admin.status().get("latest") or {}).get("tag") if admin is not None else None
+            if not isinstance(tag, str) or not re.fullmatch(r"v?\d+(\.\d+){0,3}[A-Za-z0-9.\-]*", tag):
+                return self._send(409, "No release is known yet. Click Check for updates first.\n")
+            with store.lock:
+                asked = store.push_update(None if ids == "all" else ids, tag)
+            log.info("push-update %s to %s from %s", ", ".join(asked) or "(none)", tag, self.client_address[0])
+            self._send(200, json.dumps({"tag": tag, "asked": asked}) + "\n", "application/json")
+
         def do_POST(self):
             if self.path == "/ui/admin":
                 return self._post_admin()
+            if self.path == "/ui/push-update":
+                return self._post_push_update()
             if self.path == "/ui/location":
                 return self._post_location()
             if self.path == "/ui/custodian":
@@ -986,8 +1136,10 @@ def make_handler(store: Store, tokens: set[str], dashboard: Dashboard | None = N
             except ValueError as e:
                 return self._send(400, f"bad json: {e}\n")
             n = store.ingest(agent, readings)
+            order = store.agent_checkin(agent)
             log.info("agent %s (%s): %d readings, %d new", agent.get("agent_id"), agent.get("site"), len(readings), n)
-            self._send(200, json.dumps({"accepted": n}) + "\n", "application/json")
+            reply = {"accepted": n, **({"update": order} if order else {})}
+            self._send(200, json.dumps(reply) + "\n", "application/json")
 
     return Handler
 

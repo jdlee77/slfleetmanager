@@ -160,7 +160,7 @@ and loads map pictures from openstreetmap.org. Turn it off for the plain outline
 Each Pi has an updater that checks this repository's GitHub releases once a day.
 On the dashboard, **Admin** shows the installed and latest versions, the release
 notes, an **Install** button, this Pi's health (temperature, memory, SD card,
-services) and the version every field Pi reports.
+services) and the version every field Pi reports, with buttons to update them.
 
 Installing a release:
 
@@ -178,9 +178,29 @@ Settings → Developer settings → Fine-grained tokens, choose only this reposi
 set **Contents** to **Read-only**. Paste it on the Admin page, in the wizard, as
 `GITHUB_TOKEN` in `starlink.txt`, or with `sudo starlink-update set-token`.
 
-Field Pis have no dashboard: turn on automatic updates there (wizard, or
-`AUTO_UPDATE=yes` in `starlink.txt`), or run `sudo starlink-update install` over SSH.
-A read-only SD card can't take updates until read-only mode is off.
+### Updating field Pis from the dashboard
+
+Field Pis have no dashboard of their own, and they're usually behind cellular, a
+Peplink or a firewall, so the central dashboard can't connect to them. Instead it
+answers them: on **Admin → Field Pis and connectors**, **Update to vX.Y.Z** (one Pi) or
+**Update all field Pis** asks for the latest release, and the next time each Pi sends
+readings (usually within a minute) the receiver's reply carries the request.
+
+1. The agent hands the request to its Pi's updater, once (it writes
+   `/var/lib/starlink-agent/update-request.json`, which `starlink-update.path` watches).
+2. The updater installs only the latest release from GitHub whose SHA-256 matches, and
+   rolls back if the services don't come back, exactly as **Install** does. The agent can't
+   change the updater's settings or token, or ask for anything else.
+3. The agent reports the updater's status with its readings, so the Admin page shows
+   *requested → installing → up to date*, or why it failed (**Try again** or **Cancel**).
+   The terminals' event logs record each step.
+
+Each field Pi downloads from GitHub itself: it needs internet access and, while the
+repository is private, its own token. Pis on v0.4.0 or older don't understand the
+request yet: update those once with `sudo starlink-update install` over SSH, or turn on
+automatic updates there (wizard, or `AUTO_UPDATE=yes` in `starlink.txt`), which installs
+new releases by itself within a day. InControl connectors run on the receiver Pi and
+update with it. A read-only SD card can't take updates until read-only mode is off.
 
 | Task | Command |
 |---|---|

@@ -187,8 +187,8 @@ answers, so pressing Enter keeps them.
    - Dashboard: Yes, open to this network; dashboard password (keep the current
      one if asked).
    - Tailscale: optional (useful for field Pis).
-   - Software updates: No for a Pi I can reach (I'll click Install); Yes for a
-     field Pi.
+   - Software updates: No is fine (I'll click Install, or update field Pis from
+     the central dashboard's Admin page); Yes if I want it to install by itself.
    - GitHub access: paste the token (hidden), or leave blank and add it later on
      the Admin page.
    - Read-only SD card: No while testing.
@@ -246,9 +246,16 @@ answers, so pressing Enter keeps them.
    and the badge says **failed, rolled back**; open **Update log**.
 5. Optional: tick **Install new releases automatically**.
 
-Field Pis (no dashboard of their own) update themselves with `AUTO_UPDATE=yes`
-or the wizard's "Yes", or by hand over SSH: `sudo starlink-update install`. A
-read-only card must have read-only mode turned off first.
+**Field Pis** (v0.5.0 or newer) are updated from the central dashboard: **Admin**
+→ *Field Pis and connectors* → **Update to v…** on one Pi, or **Update all field
+Pis**. Each Pi picks the request up the next time it sends readings (usually within
+a minute), installs from GitHub, and the table shows *requested → installing → up to
+date*, or why it failed (**Try again** / **Cancel**). Each field Pi needs internet
+and its own GitHub token while the repository is private.
+
+A field Pi on v0.4.0 or older shows *too old to take updates from here*: update it
+once over SSH with `sudo starlink-update install` (or turn on automatic updates on
+it). A read-only card must have read-only mode turned off first.
 
 **Publishing a new release** (repository owner): GitHub → Releases → Draft a new
 release → tag `v<version>` matching the `VERSION` file (e.g. `v0.3.1`), target
@@ -288,6 +295,9 @@ by hand on the tag (Run workflow → Tags).
 | Admin: *has no releases yet* / *release has no starlink-fleet-…* | Not published, or the build hasn't finished | Publish the release; wait for the green Actions run |
 | Admin: *The SD card is read-only* | Read-only mode on | `sudo raspi-config nonint do_overlayfs 1`, reboot, update, then `... do_overlayfs 0` and reboot |
 | Admin: **failed, rolled back** | New version didn't start | Old version restored; read **Update log** |
+| Field Pi: *too old to take updates from here* | It runs v0.4.0 or older | Once over SSH on that Pi: `sudo starlink-update install` |
+| Field Pi: *failed: … access token* | No GitHub token on that Pi | On that Pi: `sudo starlink-update set-token`, paste, Enter; then **Try again** |
+| Field Pi stays *requested* | It isn't reporting in | Check it's online (Last reading); it picks the request up when it reports |
 | Terminal **Offline** but dish works | Agent stopped reporting | `systemctl status starlink-agent` on the Pi; check power and network |
 | Pi reboots by itself | Weak power or heat | Official supply; `vcgencmd get_throttled` should say `throttled=0x0` |
 | `pip` fails / wrong architecture | 32-bit OS | `uname -m` must print `aarch64`; reflash with 64-bit |

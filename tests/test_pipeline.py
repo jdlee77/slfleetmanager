@@ -101,7 +101,7 @@ class PipelineTest(unittest.TestCase):
         r["interval_s"] = 60
         self.clock += dt.timedelta(minutes=1)
         self.outbox.add([r])
-        return self.agent.flush(self.outbox, self.cfg, self.meta) if send else 0
+        return self.agent.flush(self.outbox, self.cfg, self.meta)[0] if send else 0
 
     def get(self, path, token="secret-token"):
         req = urllib.request.Request(self.base + path, headers={"Authorization": f"Bearer {token}"})
@@ -186,7 +186,7 @@ class PipelineTest(unittest.TestCase):
             self.assertEqual(self.cycle(), 0)
         self.assertEqual(len(self.outbox.q), 4)
         self.cfg["receiver_url"] = self.base + "/v1/readings"
-        self.assertEqual(self.agent.flush(self.outbox, self.cfg, self.meta), 4)
+        self.assertEqual(self.agent.flush(self.outbox, self.cfg, self.meta)[0], 4)
         self.assertEqual(len(self.outbox.q), 0)
         self.assertEqual(self.terminal()["status"], "Online")
 
