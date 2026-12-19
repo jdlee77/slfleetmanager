@@ -85,6 +85,7 @@ anything: `sudo DRY_RUN=1 bash starlink-setup.sh`. It logs to
 Rebuild `dist/starlink-setup.sh` after changing any file: `./build-installer.sh`.
 
 ## Web dashboard
+<img width="1343" height="590" alt="2026-12-18_21-19-48" src="https://github.com/user-attachments/assets/bc00d400-7422-4f35-8322-4d1a23dce533" />
 
 
 With the dashboard on, open `http://<pi-hostname>.local:8080/` from any phone or
