@@ -38,7 +38,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 log = logging.getLogger("starlink-incontrol")
 
 # Field names to look for in a Starlink object, most likely first. Matched

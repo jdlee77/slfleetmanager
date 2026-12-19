@@ -77,7 +77,7 @@ def _read_version() -> str:
                 return f.read().strip()
         except OSError:
             pass
-    return "0.3.0"
+    return "0.3.1"
 
 
 RECEIVER_VERSION = _read_version()
