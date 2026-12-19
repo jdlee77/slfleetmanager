@@ -86,7 +86,6 @@ Rebuild `dist/starlink-setup.sh` after changing any file: `./build-installer.sh`
 
 ## Web dashboard
 
-<img width="1347" height="595" alt="image" src="https://github.com/user-attachments/assets/dfabedbf-f7f2-4536-b2b9-5dde319b7138" />
 
 With the dashboard on, open `http://<pi-hostname>.local:8080/` from any phone or
 computer on the same network and sign in as `admin` with the dashboard password.
