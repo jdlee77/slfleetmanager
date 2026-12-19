@@ -163,12 +163,12 @@ answers, so pressing Enter keeps them.
 3. **Copy it to the Pi** (on the computer, in PowerShell; replace user, IP and
    version):
    ```
-   scp $HOME\Downloads\starlink-fleet-v0.3.1.tar.gz starlink@192.168.1.46:~
+   scp $HOME\Downloads\starlink-fleet-v0.3.1.tar.gz starlink@192.168.1.50:~
    ```
    On a Mac use `~/Downloads/...` instead of `$HOME\Downloads\...`. Type `yes`
    the first time, then the Pi's password (nothing shows while typing). Done
    at `100%`.
-4. **Sign in to the Pi:** `ssh starlink@192.168.1.46` (or use the Pi's own
+4. **Sign in to the Pi:** `ssh starlink@192.168.1.50` (or use the Pi's own
    keyboard). The prompt changes to `user@hostname:~ $`.
 5. **On the Pi**, one line at a time:
    ```
@@ -202,7 +202,7 @@ answers, so pressing Enter keeps them.
 - **User name:** what was set in Imager. On the Pi's screen it's before the `@`
   in the prompt, e.g. `starlink@raspberrypi:~ $`.
 - **IP address:** on the Pi's login screen (the Dashboard line, e.g.
-  `http://192.168.1.46:8080/`), or run `hostname -I` on the Pi (first number),
+  `http://192.168.1.50:8080/`), or run `hostname -I` on the Pi (first number),
   or look in the Starlink app under Network.
 - Prefer the IP address: Windows often can't find `.local` names.
 
